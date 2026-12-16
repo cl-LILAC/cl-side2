@@ -419,10 +419,10 @@ Older revisions NEVER overwrite newer revisions of the same uid."
                                                   :epoch cur-epoch
                                                   :cursor ecur
                                                   :role (or (jget item "role") "")
-                                                  :kind (or (jget item "kind") "")
+                                                  :kind (or (jget item "tool_category") (jget item "kind") "")
                                                   :status (or (jget item "status") "complete")
-                                                  :text (or (jget item "text") "")
-                                                  :detail (or (jget item "detail") "")
+                                                  :text (or (jget item "markdown") (jget item "text") "")
+                                                  :detail (or (jget item "tool_summary") (jget item "detail") "")
                                                   :tool-name (or (jget item "tool_name") "")
                                                   :exit-code (let ((ec (jget item "exit_code")))
                                                                (when (integerp ec) ec))
@@ -614,7 +614,7 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
          (pending (when key (gethash key (client-pending-reqs client))))
          (ok (jtruthy (jget msg "ok")))
          (req-name (or (jget msg "request") (jget msg "method") (and pending (pending-request-method pending)) ""))
-         (res (jget msg "result"))
+         (res (or (jget msg "payload") (jget msg "result")))
          (err (jget msg "error"))
          (msg-gen (jget msg "conn_generation")))
     ;; Discard stale replies explicitly stamped with an older conn_generation
@@ -703,11 +703,13 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
        (%reduce-welcome client msg))
       ((string= mtype "response")
        (%reduce-response client msg))
-      ;; side2.v2 envelope: {"type": "event", "event": "...", "epoch": ..., "cursor": ..., "data": {...}}
+      ;; side2.v2 envelope: {"type": "event", "event": "...", "epoch": ..., "cursor": ..., "payload": {...}}
       ((string= mtype "event")
        (when (%update-continuity client msg)
          (let* ((ev-name (or (jget msg "event") ""))
-                (data (or (and (hash-table-p (jget msg "data")) (jget msg "data")) msg)))
+                (data (or (and (hash-table-p (jget msg "payload")) (jget msg "payload"))
+                          (and (hash-table-p (jget msg "data")) (jget msg "data"))
+                          msg)))
            (%reduce-event-payload client ev-name data msg))))
       ;; side2.v2 resume response/push
       ((string= mtype "resume")
