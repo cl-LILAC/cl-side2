@@ -700,19 +700,25 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
          (when (and (hash-table-p res) pending (pending-request-context pending))
            (let* ((ctx (pending-request-context pending))
                   (peer (car ctx))
-                  (sid (cdr ctx))
+                  (sid (if (consp (cdr ctx)) (cadr ctx) (cdr ctx)))
+                  (req-start (if (consp (cdr ctx)) (or (cddr ctx) 0) 0))
                   (s (fleet-find-session fleet sid :peer-id peer)))
              (when s
-               (let* ((lines (jget res "lines"))
+               (let* ((lines (or (jget res "lines") (jget res "rows")))
                       (n (if (vectorp lines) (length lines) 0))
-                      (rows (make-array n :initial-element "")))
+                      (rows (make-array n :initial-element ""))
+                      (raw-total (jget res "total"))
+                      (raw-start (jget res "start_row"))
+                      (total (or (and raw-total (ignore-errors (parse-u64-id raw-total))) 0))
+                      (start-row (or (and raw-start (ignore-errors (parse-u64-id raw-start)))
+                                     req-start)))
                  (when (vectorp lines)
                    (dotimes (i n)
                      (let ((ln (aref lines i)))
                        (setf (aref rows i)
                              (if (hash-table-p ln) (or (jget ln "text") "") (princ-to-string ln))))))
-                 (setf (session-scrollback-total s) (or (jget res "total") 0)
-                       (session-scrollback-start s) (or (jget res "start_row") 0)
+                 (setf (session-scrollback-total s) total
+                       (session-scrollback-start s) start-row
                        (session-scrollback-rows s) rows))))))
         ((string= req-name "tab.select_shell")
          (when (hash-table-p res)
@@ -1065,12 +1071,13 @@ If disconnected, fails immediately with :not-sent (never queues mutations across
                        :peer-id peer-id :on-success on-success :on-error on-error))
 
 (defun read-scrollback (client session-id &key (start-row 0) (max-rows 240) peer-id on-success on-error)
-  (let ((resolved-peer (%fleet-resolve-peer (client-fleet client) peer-id)))
+  (let ((resolved-peer (%fleet-resolve-peer (client-fleet client) peer-id))
+        (sr (max 0 start-row)))
     (client-send-request client "terminal.scrollback"
                          (list "session_id" (%encode-wire-id client session-id)
-                               "start_row" (max 0 start-row)
+                               "start_row" sr
                                "max_rows" (max 1 (min 512 max-rows)))
-                         :context (cons resolved-peer (parse-u64-id session-id))
+                         :context (cons resolved-peer (cons (parse-u64-id session-id) sr))
                          :peer-id peer-id :on-success on-success :on-error on-error)))
 
 (defun subscribe-transcript (client session-id &key cursor epoch limit peer-id on-success on-error)
