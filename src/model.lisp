@@ -291,6 +291,13 @@
   (let ((fd (transport-fd transport)))
     (if fd (list fd) nil)))
 
+(defgeneric transport-wants-write-p (transport)
+  (:documentation "Whether to wait for writable readiness in addition to reads."))
+
+(defmethod transport-wants-write-p (transport)
+  (declare (ignore transport))
+  nil)
+
 (defgeneric transport-next-deadline-ms (transport now-ms)
   (:documentation "Return monotonic deadline in ms when TRANSPORT next needs polling, or NIL."))
 

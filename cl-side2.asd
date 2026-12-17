@@ -14,6 +14,7 @@
      (:file "ws-frame")
      (:file "frame-binary")
      (:file "model")
+     (:file "transport")
      (:file "client")
      (:file "desktop")
      (:file "mock-transport")))))
@@ -28,7 +29,7 @@
   ((:module "src"
     :serial t
     :components
-    ((:file "transport")
+    ((:file "socket-io")
      (:file "ws-unix")
      (:file "ws-tcp")))))
 

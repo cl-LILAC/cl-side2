@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Run from the parent of the five checkouts, with side2d already built.
+set -euo pipefail
+root=$PWD
+SIDE2D="${SIDE2D:-$root/side2d/build/side2d}"
+export CL_SIDE2_DIR="$root/cl-side2" GLISH_DIR="$root/glish"
+[[ -x $SIDE2D ]] || { echo "Missing executable: $SIDE2D" >&2; exit 1; }
+SIDE2D=$(realpath "$SIDE2D")
+export SIDE2D
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+export HOME="$scratch" XDG_RUNTIME_DIR="$scratch/run" XDG_CONFIG_HOME="$scratch/config"
+export XDG_CACHE_HOME="$scratch/cache" PYTHONDONTWRITEBYTECODE=1
+mkdir -m 700 "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+
+python3 side2d/tests/ws_v2_test.py "$SIDE2D"
+make -C cl-side2 test
+make -C glish build-shim
+(cd cadrlet && python3 tests/side2-integration.py)
+make -C generix SIDE2_REQUIRE_NATIVE=1 test-side2

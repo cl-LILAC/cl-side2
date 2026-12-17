@@ -9,71 +9,6 @@
 
 (in-package #:cl-side2)
 
-(defstruct (ws-endpoint (:constructor make-ws-endpoint (&key (host "127.0.0.1")
-                                                             (port 8782)
-                                                             (path "/v1")
-                                                             (tls-p nil)
-                                                             (expected-pin nil))))
-  (host "127.0.0.1" :type string)
-  (port 8782 :type integer)
-  (path "/v1" :type string)
-  (tls-p nil)
-  (expected-pin nil :type (or null string)))
-
-(defun parse-ws-url (url)
-  "Parse ws:// or wss:// URL into a WS-ENDPOINT struct."
-  (let* ((s (string-trim '(#\Space #\Tab #\Return #\Newline) url))
-         (tls-p nil)
-         (default-port 8782)
-         (rest (cond
-                 ((and (>= (length s) 6) (string-equal s "wss://" :end1 6))
-                  (setf tls-p t default-port 443)
-                  (subseq s 6))
-                 ((and (>= (length s) 5) (string-equal s "ws://" :end1 5))
-                  (setf tls-p nil default-port 8782)
-                  (subseq s 5))
-                 (t s)))
-         (slash (position #\/ rest))
-         (hostport (if slash (subseq rest 0 slash) rest))
-         (path (if slash (subseq rest slash) "/v1"))
-         (colon (position #\: hostport :from-end t)))
-    (multiple-value-bind (host port)
-        (if (and colon (not (position #\] hostport :start colon)))
-            (let ((p (ignore-errors (parse-integer hostport :start (1+ colon)))))
-              (unless (and (integerp p) (<= 1 p 65535))
-                (error 'side2-protocol-error :reason (format nil "invalid port in WS URL ~S" url)))
-              (values (string-trim "[]" (subseq hostport 0 colon)) p))
-            (values (string-trim "[]" hostport) default-port))
-      (make-ws-endpoint :host host :port port :path path :tls-p tls-p))))
-
-(defun parse-ws-urls (spec)
-  "Parse a URL string (single or comma/whitespace-separated) or list of URL strings / WS-ENDPOINT structs
-into a list of WS-ENDPOINT structs."
-  (labels ((split-str (s)
-             (let ((out nil)
-                   (len (length s))
-                   (start 0))
-               (loop while (< start len) do
-                 (let ((sep (position-if (lambda (c) (member c '(#\, #\Space #\Tab #\Return #\Newline)))
-                                         s :start start)))
-                   (let ((part (subseq s start (or sep len))))
-                     (when (> (length part) 0)
-                       (push (parse-ws-url part) out)))
-                   (if sep
-                       (setf start (1+ sep))
-                       (return))))
-               (nreverse out))))
-    (cond
-      ((null spec) nil)
-      ((typep spec 'ws-endpoint) (list spec))
-      ((stringp spec) (split-str spec))
-      ((listp spec)
-       (loop for item in spec
-             nconc (parse-ws-urls item)))
-      (t
-       (error 'side2-transport-error :kind :config
-              :reason (format nil "unsupported WS endpoint spec: ~S" spec))))))
-
 (defstruct (%tcp-attempt (:constructor %make-tcp-attempt))
   (id 0 :type integer)
   (generation 0 :type integer)
@@ -154,8 +89,12 @@ If any endpoint uses TLS (wss:// or :tls-p t) and :TLS-WRAPPER is NIL, connect F
       (call-next-method)))
 
 (defmethod transport-fd ((tr ws-tcp-transport))
-  (or (call-next-method)
-      (first (transport-fds tr))))
+  (if (eq (%tr-state tr) :connecting)
+      (first (transport-fds tr))
+      (call-next-method)))
+
+(defmethod transport-wants-write-p ((tr ws-tcp-transport))
+  (or (eq (%tr-state tr) :connecting) (call-next-method)))
 
 (defun %resolve-ipv4-address (host)
   "Resolve dotted IPv4 literal or hostname to a 4-byte (unsigned-byte 8) vector."

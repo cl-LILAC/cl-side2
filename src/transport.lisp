@@ -1,22 +1,80 @@
-;;;; transport.lisp — Shared non-blocking RFC 6455 socket transport base for cl-side2/transport
-;;;;
-;;;; Provides:
-;;;; - ws-socket-transport base class (used by ws-unix-transport & ws-tcp-transport)
-;;;; - Non-blocking partial read/write drain (sb-bsd-sockets)
-;;;; - Bounded send queue with explicit side2-backpressure-error
-;;;; - Automatic RFC 6455 handshake, client masking, keepalive Ping/Pong, and clean Close
-;;;; - Monotonic next-deadline computation for poll/epoll/select event loops
-;;;; - Image-dump safe: no sockets or FDs created at load time
+;;;; WebSocket state machine shared by native sockets and external I/O adapters.
+;;;; No socket library or FFI is required by this module.
 
 (in-package #:cl-side2)
+
+(defstruct (ws-endpoint (:constructor make-ws-endpoint (&key (host "127.0.0.1")
+                                                             (port 8782)
+                                                             (path "/v1")
+                                                             (tls-p nil)
+                                                             (expected-pin nil))))
+  (host "127.0.0.1" :type string)
+  (port 8782 :type integer)
+  (path "/v1" :type string)
+  (tls-p nil)
+  (expected-pin nil :type (or null string)))
+
+(defun parse-ws-url (url)
+  "Parse ws:// or wss:// URL into a WS-ENDPOINT struct."
+  (let* ((s (string-trim '(#\Space #\Tab #\Return #\Newline) url))
+         (tls-p nil)
+         (default-port 8782)
+         (rest (cond
+                 ((and (>= (length s) 6) (string-equal s "wss://" :end1 6))
+                  (setf tls-p t default-port 443)
+                  (subseq s 6))
+                 ((and (>= (length s) 5) (string-equal s "ws://" :end1 5))
+                  (setf tls-p nil default-port 8782)
+                  (subseq s 5))
+                 (t s)))
+         (slash (position #\/ rest))
+         (hostport (if slash (subseq rest 0 slash) rest))
+         (path (if slash (subseq rest slash) "/v1"))
+         (colon (position #\: hostport :from-end t)))
+    (multiple-value-bind (host port)
+        (if (and colon (not (position #\] hostport :start colon)))
+            (let ((p (ignore-errors (parse-integer hostport :start (1+ colon)))))
+              (unless (and (integerp p) (<= 1 p 65535))
+                (error 'side2-protocol-error :reason (format nil "invalid port in WS URL ~S" url)))
+              (values (string-trim "[]" (subseq hostport 0 colon)) p))
+            (values (string-trim "[]" hostport) default-port))
+      (make-ws-endpoint :host host :port port :path path :tls-p tls-p))))
+
+(defun parse-ws-urls (spec)
+  "Parse a URL string (single or comma/whitespace-separated) or list of URL strings / WS-ENDPOINT structs
+into a list of WS-ENDPOINT structs."
+  (labels ((split-str (s)
+             (let ((out nil)
+                   (len (length s))
+                   (start 0))
+               (loop while (< start len) do
+                 (let ((sep (position-if (lambda (c) (member c '(#\, #\Space #\Tab #\Return #\Newline)))
+                                         s :start start)))
+                   (let ((part (subseq s start (or sep len))))
+                     (when (> (length part) 0)
+                       (push (parse-ws-url part) out)))
+                   (if sep
+                       (setf start (1+ sep))
+                       (return))))
+               (nreverse out))))
+    (cond
+      ((null spec) nil)
+      ((typep spec 'ws-endpoint) (list spec))
+      ((stringp spec) (split-str spec))
+      ((listp spec)
+       (loop for item in spec
+             nconc (parse-ws-urls item)))
+      (t
+       (error 'side2-transport-error :kind :config
+              :reason (format nil "unsupported WS endpoint spec: ~S" spec))))))
 
 (defparameter *default-max-send-queue-bytes* (* 4 1024 1024))
 (defparameter *default-handshake-timeout-ms* 5000)
 (defparameter *default-ping-interval-ms* 20000)
 (defparameter *default-pong-timeout-ms* 10000)
 
-(defclass ws-socket-transport ()
-  ((socket               :initarg :socket               :initform nil :accessor %tr-socket)
+(defclass ws-stream-transport ()
+  ((fd :initarg :fd :initform nil :accessor %tr-fd)
    (state                :initarg :state                :initform :disconnected :accessor %tr-state)
    (generation           :initarg :generation           :initform 0   :accessor %tr-generation)
    (subprotocol          :initarg :subprotocol          :initform +ws-subprotocol-v2+ :accessor %tr-requested-subprotocol)
@@ -53,33 +111,28 @@
    (write-fn             :initarg :write-fn             :initform nil :accessor %tr-write-fn)
    (close-fn             :initarg :close-fn             :initform nil :accessor %tr-close-fn)))
 
-(defmethod transport-state ((tr ws-socket-transport))
+(defmethod transport-state ((tr ws-stream-transport))
   (%tr-state tr))
 
-(defmethod transport-generation ((tr ws-socket-transport))
+(defmethod transport-generation ((tr ws-stream-transport))
   (%tr-generation tr))
 
-(defmethod transport-subprotocol ((tr ws-socket-transport))
+(defmethod transport-subprotocol ((tr ws-stream-transport))
   (%tr-negotiated-protocol tr))
 
-(defmethod transport-fd ((tr ws-socket-transport))
-  (let ((sock (%tr-socket tr)))
-    (when sock
-      (ignore-errors (sb-bsd-sockets:socket-file-descriptor sock)))))
+(defmethod transport-fd ((tr ws-stream-transport))
+  (%tr-fd tr))
 
-;;; ============================================================================
-;;; Low-Level Non-Blocking Socket Helpers
-;;; ============================================================================
+(defmethod %tr-raw-read ((tr ws-stream-transport) scratch)
+  (funcall (%tr-read-fn tr) scratch))
 
-(defun %socket-safe-close (sock)
-  (when sock
-    (ignore-errors (sb-bsd-sockets:socket-close sock))))
+(defmethod %tr-raw-write ((tr ws-stream-transport) octets start end)
+  (funcall (%tr-write-fn tr) octets start end))
 
-(defun %tr-reset-io-state (tr)
+(defmethod %tr-reset-io-state ((tr ws-stream-transport))
   (when (%tr-close-fn tr)
     (ignore-errors (funcall (%tr-close-fn tr))))
-  (%socket-safe-close (%tr-socket tr))
-  (setf (%tr-socket tr) nil
+  (setf (%tr-fd tr) nil
         (%tr-read-fn tr) nil
         (%tr-write-fn tr) nil
         (%tr-close-fn tr) nil
@@ -106,57 +159,6 @@
     (incf (%tr-tx-queued-bytes tr) len)
     (setf (%tr-tx-queue tr) (nconc (%tr-tx-queue tr) (list (cons octets 0))))
     t))
-
-(defun %tr-raw-write (tr octets start end)
-  "Write OCTETS[START..END) non-blockingly. Returns bytes written (>=0), :AGAIN, or signals error."
-  (let ((wfn (%tr-write-fn tr)))
-    (when wfn
-      (return-from %tr-raw-write (funcall wfn octets start end))))
-  (let ((sock (%tr-socket tr)))
-    (unless sock
-      (error 'side2-disconnected :host (%tr-host-header tr) :reason "socket closed"))
-    (let* ((chunk (if (and (= start 0) (= end (length octets)))
-                      octets
-                      (subseq octets start end)))
-           (n (handler-case
-                  (sb-bsd-sockets:socket-send sock chunk (length chunk))
-                (sb-bsd-sockets:try-again-error () :again)
-                (sb-bsd-sockets:interrupted-error () :again)
-                (sb-bsd-sockets:socket-error (e)
-                  (error 'side2-disconnected
-                         :host (%tr-host-header tr)
-                         :reason (format nil "socket write error: ~A" e))))))
-      (cond
-        ((eq n :again) :again)
-        ((null n) :again)
-        ((integerp n) n)
-        (t :again)))))
-
-;; A plain SB-UNIX:UNIX-READ call boxes the buffer address on each
-;; nonblocking read. Pass it directly to read(2) while the vector is pinned.
-(sb-alien:define-alien-routine ("read" %read-socket) sb-alien:long
-  (fd sb-alien:int) (buffer sb-alien:unsigned-long) (size sb-alien:unsigned-long))
-
-(defun %tr-raw-read (tr scratch)
-  "Read non-blockingly into SCRATCH. Returns (values count status) where status is :OK, :AGAIN, or :EOF."
-  (let ((rfn (%tr-read-fn tr)))
-    (when rfn
-      (return-from %tr-raw-read (funcall rfn scratch))))
-  (let ((sock (%tr-socket tr)))
-    (unless sock
-      (return-from %tr-raw-read (values 0 :eof)))
-    ;; The receive buffer already belongs to the transport. Read straight
-    ;; into it, avoiding condition construction on every idle EAGAIN.
-    (sb-sys:with-pinned-objects (scratch)
-      (let ((n (%read-socket (sb-bsd-sockets:socket-file-descriptor sock)
-                             (sb-sys:sap-int (sb-sys:vector-sap scratch)) (length scratch))))
-        (cond ((zerop n) (values 0 :eof))
-              ((plusp n) (values n :ok))
-              (t (let ((errno (sb-alien:get-errno)))
-                   (if (or (= errno sb-unix:eagain) (= errno sb-unix:eintr))
-                       (values 0 :again)
-                       (error 'side2-disconnected :host (%tr-host-header tr)
-                              :reason (format nil "socket read failed (errno ~D)" errno))))))))))
 
 (defun %tr-flush-tx (tr)
   "Drain queued outbound bytes non-blockingly until queue is empty or socket would block."
@@ -196,27 +198,45 @@
     (%tr-flush-tx tr)))
 
 ;;; ============================================================================
-;;; Transport Generic Methods on ws-socket-transport
+;;; Transport Generic Methods on ws-stream-transport
 ;;; ============================================================================
 
-(defmethod transport-next-deadline-ms ((tr ws-socket-transport) now-ms)
-  (case (%tr-state tr)
-    (:handshaking
-     (%tr-handshake-deadline tr))
-    (:open
-     (let ((deadlines nil))
-       (when (%tr-tx-queue tr)
-         (push now-ms deadlines))
-       (cond
-         ((%tr-ping-sent-ms tr)
-          (push (+ (%tr-ping-sent-ms tr) (%tr-pong-timeout-ms tr)) deadlines))
-         ((and (%tr-ping-interval-ms tr) (> (%tr-ping-interval-ms tr) 0))
-          (push (+ (%tr-last-rx-ms tr) (%tr-ping-interval-ms tr)) deadlines)))
-       (when deadlines
-         (reduce #'min deadlines))))
-    (otherwise nil)))
+(defun open-ws-stream (fd read-fn write-fn close-fn
+                       &key (host "localhost") port (path "/v2") token
+                         (subprotocol +ws-subprotocol-v2+) (require-subprotocol t)
+                         (handshake-timeout-ms *default-handshake-timeout-ms*)
+                         (ping-interval-ms *default-ping-interval-ms*))
+  "Take ownership of an already connected FD and begin a WebSocket upgrade.
+READ-FN fills an octet vector and returns count and :OK, :AGAIN or :EOF.
+WRITE-FN takes octets, start and end and returns a positive count or :AGAIN.
+CLOSE-FN takes no arguments. Signal SIDE2-ERROR on other I/O failures.
+Drive the returned transport with TRANSPORT-POLL until :OPEN or :ERROR."
+  (let ((tr (make-instance 'ws-stream-transport
+                           :fd fd :read-fn read-fn :write-fn write-fn :close-fn close-fn
+                           :generation 1 :host-header host :port-header port :path path
+                           :token token :subprotocol subprotocol
+                           :require-subprotocol require-subprotocol
+                           :handshake-timeout-ms handshake-timeout-ms
+                           :ping-interval-ms ping-interval-ms)))
+    (handler-case
+        (progn (%tr-begin-handshake tr (monotonic-ms)) tr)
+      (error (e) (%tr-reset-io-state tr) (error e)))))
 
-(defmethod transport-send-text ((tr ws-socket-transport) text)
+(defmethod transport-wants-write-p ((tr ws-stream-transport))
+  (not (null (%tr-tx-queue tr))))
+
+(defmethod transport-next-deadline-ms ((tr ws-stream-transport) now-ms)
+  (declare (ignore now-ms))
+  ;; Write readiness is an I/O interest, not an expired timer. Keep this
+  ;; idle path cons-free, including when a keepalive is outstanding.
+  (case (%tr-state tr)
+    (:handshaking (%tr-handshake-deadline tr))
+    (:open
+     (cond ((%tr-ping-sent-ms tr) (+ (%tr-ping-sent-ms tr) (%tr-pong-timeout-ms tr)))
+           ((and (%tr-ping-interval-ms tr) (plusp (%tr-ping-interval-ms tr)))
+            (+ (%tr-last-rx-ms tr) (%tr-ping-interval-ms tr)))))))
+
+(defmethod transport-send-text ((tr ws-stream-transport) text)
   (unless (eq (%tr-state tr) :open)
     (error 'side2-disconnected :host (%tr-host-header tr) :reason "transport is not open"))
   ;; Always mask client-to-server frames (RFC 6455, including on AF_UNIX!)
@@ -225,7 +245,7 @@
     (%tr-flush-tx tr)
     t))
 
-(defmethod transport-send-binary ((tr ws-socket-transport) octets)
+(defmethod transport-send-binary ((tr ws-stream-transport) octets)
   (unless (eq (%tr-state tr) :open)
     (error 'side2-disconnected :host (%tr-host-header tr) :reason "transport is not open"))
   (let ((frame (ws-encode-frame +ws-opcode-binary+ octets :mask t :fin t)))
@@ -233,8 +253,8 @@
     (%tr-flush-tx tr)
     t))
 
-(defmethod transport-close ((tr ws-socket-transport) &key (code 1000) (reason "client close"))
-  (when (and (%tr-socket tr) (eq (%tr-state tr) :open))
+(defmethod transport-close ((tr ws-stream-transport) &key (code 1000) (reason "client close"))
+  (when (eq (%tr-state tr) :open)
     (ignore-errors
       (let ((frame (ws-encode-close-frame :code code :reason reason :mask t)))
         (%tr-enqueue-bytes tr frame :allow-bypass-limit t)
@@ -251,6 +271,24 @@
       (adjust-array buf (max new-len (* 2 (max 256 (array-dimension buf 0))))))
     (setf (fill-pointer buf) new-len)
     (replace buf scratch :start1 old-len :start2 0 :end2 count)))
+
+(defun %tr-consume-frames (tr bytes start end events)
+  "Process controls in wire order and accumulate data in reverse order."
+  (dolist (ev (ws-decoder-feed (%tr-decoder tr) bytes :start start :end end) events)
+    (case (first ev)
+      (:ping
+       (%tr-enqueue-bytes tr (ws-encode-frame +ws-opcode-pong+ (second ev) :mask t))
+       (%tr-flush-tx tr))
+      (:pong (setf (%tr-ping-sent-ms tr) nil))
+      (:close
+       (ignore-errors
+         (%tr-enqueue-bytes tr (ws-encode-close-frame :code (second ev) :reason "" :mask t)
+                            :allow-bypass-limit t)
+         (%tr-flush-tx tr))
+       (%tr-reset-io-state tr)
+       (setf (%tr-state tr) :disconnected)
+       (return (cons ev events)))
+      (otherwise (push ev events)))))
 
 (defun %tr-poll-handshake-and-open (tr now-ms)
   "Drive non-blocking handshake completion, frame reading/writing, and keepalive Ping/Pong."
@@ -278,7 +316,10 @@
                    (setf (%tr-state tr) :disconnected)
                    (push (list :close 1006 "EOF") events)
                    (return))
-                  ((and (eq status :ok) (> n 0))
+                  ((not (and (eq status :ok) (typep n 'fixnum) (<= 1 n (length scratch))))
+                   (error 'side2-disconnected :host (%tr-host-header tr)
+                          :reason "invalid WebSocket read result"))
+                  (t
                    (setf (%tr-last-rx-ms tr) now-ms)
                    (cond
                      ((eq (%tr-state tr) :handshaking)
@@ -299,42 +340,12 @@
                           (let* ((hbuf (%tr-handshake-buf tr))
                                  (hlen (length hbuf)))
                             (when (> hlen body-off)
-                              (dolist (ev (ws-decoder-feed (%tr-decoder tr) hbuf :start body-off :end hlen))
-                                (case (first ev)
-                                  (:ping
-                                   (%tr-enqueue-bytes tr (ws-encode-frame +ws-opcode-pong+ (second ev) :mask t) :allow-bypass-limit t)
-                                   (%tr-flush-tx tr))
-                                  (:pong
-                                   (setf (%tr-ping-sent-ms tr) nil))
-                                  (:close
-                                   (ignore-errors
-                                     (%tr-enqueue-bytes tr (ws-encode-close-frame :code (second ev) :reason "" :mask t) :allow-bypass-limit t)
-                                     (%tr-flush-tx tr))
-                                   (%tr-reset-io-state tr)
-                                   (setf (%tr-state tr) :disconnected)
-                                   (push ev events))
-                                  (otherwise (push ev events)))))
+                              (setf events (%tr-consume-frames tr hbuf body-off hlen events)))
                             (setf (fill-pointer hbuf) 0))
-                          (when (not (eq (%tr-state tr) :open))
-                            (return)))))
+                          (unless (eq (%tr-state tr) :open) (return)))))
                      ((eq (%tr-state tr) :open)
-                      (dolist (ev (ws-decoder-feed (%tr-decoder tr) scratch :start 0 :end n))
-                        (case (first ev)
-                          (:ping
-                           (%tr-enqueue-bytes tr (ws-encode-frame +ws-opcode-pong+ (second ev) :mask t) :allow-bypass-limit t)
-                           (%tr-flush-tx tr))
-                          (:pong
-                           (setf (%tr-ping-sent-ms tr) nil))
-                          (:close
-                           (ignore-errors
-                             (%tr-enqueue-bytes tr (ws-encode-close-frame :code (second ev) :reason "" :mask t) :allow-bypass-limit t)
-                             (%tr-flush-tx tr))
-                           (%tr-reset-io-state tr)
-                           (setf (%tr-state tr) :disconnected)
-                           (push ev events))
-                          (otherwise (push ev events))))
-                      (when (not (eq (%tr-state tr) :open))
-                        (return)))))))))
+                      (setf events (%tr-consume-frames tr scratch 0 n events))
+                      (unless (eq (%tr-state tr) :open) (return)))))))))
           ;; Keepalive Ping / Pong deadline checks when open
           (when (eq (%tr-state tr) :open)
             (cond
@@ -352,7 +363,7 @@
                (%tr-enqueue-bytes tr (ws-encode-frame +ws-opcode-ping+ nil :mask t) :allow-bypass-limit t)
                (%tr-flush-tx tr)))))
       (side2-error (e)
-        (when (and (typep e 'side2-protocol-error) (%tr-socket tr) (eq (%tr-state tr) :open))
+        (when (and (typep e 'side2-protocol-error) (eq (%tr-state tr) :open))
           (ignore-errors
             (%tr-enqueue-bytes tr (ws-encode-close-frame :code (side2-protocol-error-close-code e)
                                                          :reason (side2-error-reason e)
@@ -364,7 +375,7 @@
         (push (list :error e) events)))
     (nreverse events)))
 
-(defmethod transport-poll ((tr ws-socket-transport) now-ms)
+(defmethod transport-poll ((tr ws-stream-transport) now-ms)
   (if (member (%tr-state tr) '(:handshaking :open))
       (%tr-poll-handshake-and-open tr now-ms)
       nil))

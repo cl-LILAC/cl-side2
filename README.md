@@ -12,7 +12,7 @@ Pure Common Lisp client library for SIDE2 (`side2.v2` and `side2.phone.v1`).
 
 ## Systems
 
-- `cl-side2/core` — JSON codec, RFC 6455 framing/handshake/UTF-8, `"S2F2"` binary frame codec, CLOS model, deterministic reducer, RPC helpers, and deterministic `mock-transport`.
+- `cl-side2/core` — JSON codec, RFC 6455 framing/handshake/UTF-8, `"S2F2"` binary frame codec, CLOS model, deterministic reducer, RPC helpers, the callback-based WebSocket transport, and deterministic `mock-transport`.
 - `cl-side2/transport` — `ws-socket-transport`, `ws-unix-transport` (`AF_UNIX`), and `ws-tcp-transport` (`AF_INET` + Happy-Eyeballs).
 - `cl-side2` — Umbrella system loading both core and transport.
 
@@ -32,6 +32,20 @@ to a native grid to avoid decoding the same frame into the Lisp grid.
 `client-handle-message` accepts decoded JSON objects and `event-payload`
 returns the fields of direct or enveloped events.
 
+## Driving the transport
+
+Wait for reads on `transport-fd` and include write readiness while
+`transport-wants-write-p` is true. During a TCP race, watch every descriptor
+from `transport-fds`. Use `transport-next-deadline-ms` for the next timer
+in the `monotonic-ms` clock. Queued output no longer forces a zero timeout.
+Call `client-poll` when a descriptor is ready or a deadline expires, then
+refresh the descriptors before the next wait.
+
+`open-ws-stream` takes ownership of an already connected descriptor through
+read, write and close callbacks. It runs the same handshake, frame decoder,
+flow control and ping/pong timers as the SBCL socket transports. Cadrlet
+loads this code without loading `sb-bsd-sockets`.
+
 ## Running Tests
 
 ```sh
@@ -39,3 +53,21 @@ make test
 # or:
 sbcl --noinform --non-interactive --load tests/run-tests.lisp
 ```
+
+## Integration checks
+
+The four repositories use the shared GitHub Actions workflow in
+`.github/workflows/side2-integration.yml`. Pull requests and pushes to
+`main` run the changed repository alongside the other repositories' main
+branches. The workflow also fetches Glish for the Cadrlet shell tests.
+
+To run the same checks with local revisions, place `side2d`, `cl-side2`,
+`generix`, `cadrlet` and `glish` in one directory. From that directory run
+
+```sh
+make -C side2d daemon JOBS=2
+bash cl-side2/tests/run-stack.sh
+```
+
+The runner uses temporary homes and disposable daemons. It requires an
+executable daemon at `side2d/build/side2d` or the path in `SIDE2D`.

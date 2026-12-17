@@ -221,6 +221,8 @@
    ;; Explicit Transport Protocol
    #:transport-connect
    #:transport-fd
+   #:open-ws-stream
+   #:transport-wants-write-p
    #:transport-fds
    #:transport-next-deadline-ms
    #:transport-poll
@@ -325,6 +327,10 @@
    #:make-ws-unix-transport
    #:ws-tcp-transport
    #:make-ws-tcp-transport
+   #:tcp-transport-winner-endpoint
+   #:default-side2-ws-unix-path
+
+   ;; Endpoint configuration shared with external dialers in cl-side2/core
    #:ws-endpoint
    #:make-ws-endpoint
    #:ws-endpoint-host
@@ -332,8 +338,6 @@
    #:ws-endpoint-path
    #:ws-endpoint-tls-p
    #:ws-endpoint-expected-pin
-   #:tcp-transport-winner-endpoint
    #:parse-ws-url
    #:parse-ws-urls
-   #:default-side2-ws-unix-path
    #:monotonic-ms))
