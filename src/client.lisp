@@ -1033,13 +1033,99 @@ If disconnected, fails immediately with :not-sent (never queues mutations across
                        :non-idempotent-p t
                        :peer-id peer-id :on-success on-success :on-error on-error))
 
-(defun send-key (client session-id key &key mods peer-id on-success on-error)
-  (client-send-request client "terminal.key"
-                       (list "session_id" (%encode-wire-id client session-id)
-                             "key" key
-                             "mods" mods)
-                       :non-idempotent-p t
-                       :peer-id peer-id :on-success on-success :on-error on-error))
+(defun encode-ghostty-mods (mods)
+  "Encode MODS (nil, integer bitmask, string like \"ctrl+shift\", or sequence of names)
+into Ghostty GHOSTTY_MODS_* bitmask (SHIFT=1 CTRL=2 ALT=4 SUPER=8)."
+  (cond
+    ((null mods) 0)
+    ((integerp mods) (logand mods #xFFFF))
+    ((stringp mods)
+     (let ((bits 0)
+           (n (length mods))
+           (start 0))
+       (flet ((add-tok (raw)
+                (let ((tok (string-downcase (string-trim '(#\Space #\Tab #\Return #\Newline) raw))))
+                  (cond
+                    ((string= tok "shift") (setf bits (logior bits 1)))
+                    ((or (string= tok "ctrl") (string= tok "control")) (setf bits (logior bits 2)))
+                    ((or (string= tok "alt") (string= tok "meta") (string= tok "option")) (setf bits (logior bits 4)))
+                    ((or (string= tok "super") (string= tok "cmd")) (setf bits (logior bits 8)))))))
+         (loop while (<= start n) do
+           (let ((sep (position-if (lambda (c) (or (char= c #\+) (char= c #\,))) mods :start start)))
+             (add-tok (subseq mods start (or sep n)))
+             (if sep (setf start (1+ sep)) (return)))))
+       bits))
+    ((or (listp mods) (vectorp mods))
+     (let ((bits 0))
+       (map nil (lambda (item) (setf bits (logior bits (encode-ghostty-mods item)))) mods)
+       bits))
+    (t 0)))
+
+(defun encode-ghostty-key (key &optional (mods 0))
+  "Translate KEY (integer GhosttyKey or named string like \"Backspace\", \"Left\", \"Enter\", \"a\")
+plus MODS into (VALUES ghostty-key-int utf8-string) matching side2d Ghostty VT enums."
+  (let* ((mod-bits (encode-ghostty-mods mods))
+         (shift-p (not (zerop (logand mod-bits 1)))))
+    (cond
+      ((integerp key) (values key ""))
+      ((not (stringp key)) (values 0 ""))
+      (t
+       (let ((low (string-downcase key)))
+         (cond
+           ((or (string= low "enter") (string= low "return")) (values 58 ""))
+           ((or (string= low "escape") (string= low "esc")) (values 120 ""))
+           ((string= low "tab") (values 64 ""))
+           ((string= low "backspace") (values 53 ""))
+           ((or (string= low "delete") (string= low "del")) (values 68 ""))
+           ((string= low "insert") (values 72 ""))
+           ((string= low "space") (values 63 " "))
+           ((or (string= low "up") (string= low "arrowup")) (values 78 ""))
+           ((or (string= low "down") (string= low "arrowdown")) (values 75 ""))
+           ((or (string= low "left") (string= low "arrowleft")) (values 76 ""))
+           ((or (string= low "right") (string= low "arrowright")) (values 77 ""))
+           ((string= low "home") (values 71 ""))
+           ((string= low "end") (values 69 ""))
+           ((or (string= low "pageup") (string= low "page_up")) (values 74 ""))
+           ((or (string= low "pagedown") (string= low "page_down")) (values 73 ""))
+           ((and (>= (length low) 2) (<= (length low) 3) (char= (char low 0) #\f)
+                 (every #'digit-char-p (subseq low 1)))
+            (let ((fn (parse-integer low :start 1)))
+              (if (and (>= fn 1) (<= fn 12))
+                  (values (+ 121 (1- fn)) "")
+                  (values 0 ""))))
+           ((= (length key) 1)
+            (let* ((ch (char key 0))
+                   (code (char-code ch)))
+              (cond
+                ((alpha-char-p ch)
+                 (let* ((lc (char-downcase ch))
+                        (uc (char-upcase ch))
+                        (kcode (+ 20 (- (char-code lc) (char-code #\a)))))
+                   (values kcode (string (if (or shift-p (upper-case-p ch)) uc lc)))))
+                ((char= ch #\0) (values 6 "0"))
+                ((and (char>= ch #\1) (char<= ch #\9))
+                 (values (+ 7 (- code (char-code #\1))) (string ch)))
+                ((and (>= code #x20) (< code #x7f))
+                 (values 0 (string ch)))
+                (t (values 0 "")))))
+           (t (values 0 ""))))))))
+
+(defun send-key (client session-id key &key mods (action 1) utf8 peer-id on-success on-error)
+  (let ((fields
+          (if (eq (client-protocol client) :v2)
+              (let ((mod-bits (encode-ghostty-mods mods)))
+                (multiple-value-bind (kcode kutf8) (encode-ghostty-key key mod-bits)
+                  (list "session_id" (%encode-wire-id client session-id)
+                        "key" kcode
+                        "action" action
+                        "mods" mod-bits
+                        "utf8" (or utf8 kutf8))))
+              (let ((base (list "session_id" (%encode-wire-id client session-id)
+                                "key" key)))
+                (if mods (append base (list "mods" mods)) base)))))
+    (client-send-request client "terminal.key" fields
+                         :non-idempotent-p t
+                         :peer-id peer-id :on-success on-success :on-error on-error)))
 
 (defun send-paste (client session-id text &key peer-id on-success on-error)
   (client-send-request client "terminal.paste"

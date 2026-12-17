@@ -279,6 +279,8 @@
    #:detach-terminal
    #:send-input
    #:send-key
+   #:encode-ghostty-mods
+   #:encode-ghostty-key
    #:send-paste
    #:resize-terminal
    #:rename-terminal
