@@ -485,7 +485,11 @@ Client frames MUST always be masked (MASK defaults to T, even on AF_UNIX sockets
   (let* ((payload (etypecase payload-octets
                     ((array (unsigned-byte 8) (*)) payload-octets)
                     (string (string-to-utf8-octets payload-octets))
-                    (null (make-array 0 :element-type '(unsigned-byte 8)))))
+                    (null (make-array 0 :element-type '(unsigned-byte 8)))
+                    (vector (let* ((n (length payload-octets))
+                                   (buf (make-array n :element-type '(unsigned-byte 8))))
+                              (dotimes (i n buf)
+                                (setf (aref buf i) (logand (aref payload-octets i) #xFF)))))))
          (plen (length payload))
          (is-control (logtest opcode #x08)))
     (when (and is-control (or (> plen 125) (not fin)))

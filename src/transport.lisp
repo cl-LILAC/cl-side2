@@ -346,7 +346,7 @@
                     (> (%tr-ping-interval-ms tr) 0)
                     (>= now-ms (+ (%tr-last-rx-ms tr) (%tr-ping-interval-ms tr))))
                (setf (%tr-ping-sent-ms tr) now-ms)
-               (%tr-enqueue-bytes tr (ws-encode-frame +ws-opcode-ping+ #() :mask t) :allow-bypass-limit t)
+               (%tr-enqueue-bytes tr (ws-encode-frame +ws-opcode-ping+ nil :mask t) :allow-bypass-limit t)
                (%tr-flush-tx tr)))))
       (side2-error (e)
         (when (and (typep e 'side2-protocol-error) (%tr-socket tr) (eq (%tr-state tr) :open))

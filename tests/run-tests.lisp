@@ -1078,6 +1078,26 @@
           (client-handle-disconnect c :reason "bye" :now-ms 70)
           (check (null (client-attached-session c))))))))
 
+(deftest test-ws-ping-empty-and-generic-vector
+  ;; Regression: #() is a simple-vector (element-type T), not (array (unsigned-byte 8) (*)).
+  ;; Both NIL and #() must encode valid masked RFC 6455 Ping frames without signaling ETYPECASE.
+  (dolist (payload (list nil #() #(65 66) "hi"))
+    (let* ((frame (ws-encode-frame +ws-opcode-ping+ payload :mask t :fin t))
+           (dec (make-ws-decoder :allow-masked t))
+           (evs (ws-decoder-feed dec frame)))
+      (check-equal 1 (length evs))
+      (check-equal :ping (first (first evs)))
+      (let ((got (second (first evs))))
+        (cond
+          ((or (null payload) (= (length payload) 0))
+           (check-equal 0 (length got)))
+          ((stringp payload)
+           (check-equal "hi" (octets-to-utf8-string got)))
+          (t
+           (check-equal 2 (length got))
+           (check-equal 65 (aref got 0))
+           (check-equal 66 (aref got 1))))))))
+
 ;;; ============================================================================
 ;;; Runner
 ;;; ============================================================================
@@ -1089,6 +1109,7 @@
   (test-ws-handshake-and-accept)
   (test-ws-masking-fragmentation-control-and-bounds)
   (test-ws-prng-zero-syscall-masking)
+  (test-ws-ping-empty-and-generic-vector)
   (test-s2f2-binary-frame-snapshot-diff-and-bounds)
   (test-s2f2-zero-string-decode-and-utf8)
   (test-v2-reducer-lifecycle-transcript-resync-and-correlation)
