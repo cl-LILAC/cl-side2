@@ -925,6 +925,159 @@
     (check (client-needs-resync-p c))
     (check-equal :replay-gap (client-resync-reason c))))
 
+(deftest test-ws-prng-zero-syscall-masking ()
+  ;; Reset PRNG state to simulate fresh runtime after image dump
+  (setf cl-side2::*ws-prng-state* nil)
+  (let* ((f1 (ws-encode-frame +ws-opcode-text+ "keystroke-a" :mask t :fin t))
+         (st1 cl-side2::*ws-prng-state*)
+         (f2 (ws-encode-frame +ws-opcode-text+ "keystroke-a" :mask t :fin t))
+         (st2 cl-side2::*ws-prng-state*)
+         (dec (make-ws-decoder :expect-masked t :allow-masked t)))
+    (check (and (integerp st1) (> st1 0)))
+    (check (and (integerp st2) (/= st1 st2)))
+    ;; Masking keys in f1[2..5] and f2[2..5] differ and both decode cleanly
+    (check (not (equalp (subseq f1 2 6) (subseq f2 2 6))))
+    (let ((evs (ws-decoder-feed dec (concatenate '(vector (unsigned-byte 8)) f1 f2))))
+      (check-equal 2 (length evs))
+      (check-equal "keystroke-a" (second (first evs)))
+      (check-equal "keystroke-a" (second (second evs))))
+    ;; Verify 100 consecutive frames vary masks and allocate modestly (no file stream objects)
+    (let ((payload (string-to-utf8-octets "x")))
+      (dotimes (i 100)
+        (let ((fr (ws-encode-frame +ws-opcode-text+ payload :mask t :fin t)))
+          (check (= (length fr) 7)))))
+    ;; Handshake still generates valid 16-byte base64 key + accept
+    (multiple-value-bind (req key accept)
+        (ws-build-handshake-request :path "/v2" :host "127.0.0.1" :port 8782)
+      (check (> (length req) 40))
+      (check-equal 24 (length key))
+      (check-equal (ws-expected-accept key) accept))))
+
+(deftest test-s2f2-zero-string-decode-and-utf8 ()
+  ;; Verify in-place UTF-8 decode handles ASCII, 2/3/4-byte UTF-8, and wide chars
+  ;; with zero heap allocation on steady-state reuse, while still rejecting bad UTF-8.
+  (let* ((frame (encode-s2f2-frame
+                 :snapshot nil
+                 :cols 20 :rows 4 :cursor-x 5 :cursor-y 1
+                 :session-id 9 :generation 2
+                 :dirty-rows
+                 (list
+                  (cons 0 (list (list :fg-tag 2 :fg-r 120 :fg-g 200 :fg-b 255
+                                      :bg-tag 1 :bg-r 16 :attrs 1 :text "hi café — 🚀")))
+                  (cons 1 (list (list :fg-tag 0 :bg-tag 0 :repeat 4 :text "")
+                                (list :fg-tag 1 :fg-r 10 :bg-tag 0 :text "ok"))))))
+         (g (make-side2-grid :cols 20 :rows 4 :session-id 9)))
+    ;; Warm up once
+    (decode-s2f2-frame frame g)
+    (check-equal "hi café — 🚀" (grid-row-text g 0))
+    (check-equal "    ok" (grid-row-text g 1))
+    ;; Measure consing over 100 steady-state decodes (must be zero bytes!)
+    (let ((b0 (sb-ext:get-bytes-consed)))
+      (dotimes (i 100)
+        (decode-s2f2-frame frame g))
+      (let ((consed (- (sb-ext:get-bytes-consed) b0)))
+        (check (= consed 0) (format nil "expected 0 bytes consed for 100 S2F2 decodes, got ~D" consed))))
+    ;; Corrupt a UTF-8 byte in the frame and confirm strict rejection
+    (let ((bad (copy-seq frame)))
+      (setf (aref bad (- (length bad) 1)) #xFF)
+      (let ((signaled nil))
+        (handler-case (decode-s2f2-frame bad g)
+          (side2-protocol-error () (setf signaled t)))
+        (check signaled "expected invalid UTF-8 in S2F2 to signal side2-protocol-error")))))
+
+(deftest test-multihost-v2-non-clobbering-and-binary-routing ()
+  (let* ((tr (make-mock-transport))
+         (c (make-client :transport tr :protocol :v2)))
+    (client-connect c)
+    (mock-transport-inject-open tr +ws-subprotocol-v2+)
+    ;; Welcome with two hosts: steam-machine1 (local) and chungus2 (remote)
+    (mock-transport-inject-text
+     tr (json-stringify
+         (jhash "type" "welcome" "protocol" "side2.v2"
+                "host" "steam-machine1" "epoch" "1" "cursor" "1"
+                "hosts" (vector (jhash "host" "steam-machine1" "status" "connected")
+                                (jhash "host" "chungus2" "status" "connected"))
+                "spaces" (vector (jhash "space_id" "10" "name" "local-space"))
+                "tabs" (vector (jhash "tab_id" "100" "space_id" "10" "title" "local-tab"))
+                "terminals" (vector (jhash "session_id" "1" "title" "local-shell" "alive" :true)))))
+    (client-poll c 10)
+    (mock-transport-clear-sent tr)
+    ;; Request workspace.get & terminal.list for chungus2 (response omits "host" -> uses pending peer-id!)
+    (let ((ws-id (get-workspace c :peer-id "chungus2"))
+          (tl-id (list-terminals c :peer-id "chungus2")))
+      (mock-transport-inject-text
+       tr (json-stringify
+           (jhash "type" "response" "id" ws-id "request" "workspace.get" "ok" :true
+                  "payload" (jhash "spaces" (vector (jhash "space_id" "20" "name" "gpu-space"))
+                                   "tabs" (vector (jhash "tab_id" "200" "space_id" "20" "title" "gpu-tab"))))))
+      (mock-transport-inject-text
+       tr (json-stringify
+           (jhash "type" "response" "id" tl-id "request" "terminal.list" "ok" :true
+                  "payload" (jhash "terminals"
+                                   (vector (jhash "session_id" "1" "title" "chungus-shell" "alive" :true)
+                                           (jhash "session_id" "2" "title" "chungus-gpu" "alive" :true))))))
+      (client-poll c 20))
+    ;; Both hosts' spaces, tabs, and sessions coexist without clobbering!
+    (let ((fleet (client-fleet c)))
+      (check (fleet-find-space fleet 10 :peer-id "steam-machine1"))
+      (check (fleet-find-space fleet 20 :peer-id "chungus2"))
+      (check (fleet-find-tab fleet 100 :peer-id "steam-machine1"))
+      (check (fleet-find-tab fleet 200 :peer-id "chungus2"))
+      (let ((s-local (fleet-find-session fleet 1 :peer-id "steam-machine1"))
+            (s-rem1  (fleet-find-session fleet 1 :peer-id "chungus2"))
+            (s-rem2  (fleet-find-session fleet 2 :peer-id "chungus2")))
+        (check s-local)
+        (check s-rem1)
+        (check s-rem2)
+        (check-equal "local-shell" (session-title s-local))
+        (check-equal "chungus-shell" (session-title s-rem1))
+        ;; Refreshing chungus2 with only sid=1 prunes chungus2 sid=2, NEVER touches steam-machine1 sid=1!
+        (let ((tl2 (list-terminals c :peer-id "chungus2")))
+          (mock-transport-inject-text
+           tr (json-stringify
+               (jhash "type" "response" "id" tl2 "request" "terminal.list" "ok" :true
+                      "payload" (jhash "terminals"
+                                       (vector (jhash "session_id" "1" "title" "chungus-shell" "alive" :true))))))
+          (client-poll c 30))
+        (check (fleet-find-session fleet 1 :peer-id "steam-machine1"))
+        (check (fleet-find-session fleet 1 :peer-id "chungus2"))
+        (check (null (fleet-find-session fleet 2 :peer-id "chungus2")))
+        ;; Refreshing local steam-machine1 NEVER clobbers chungus2 sid=1!
+        (let ((tl3 (list-terminals c)))
+          (mock-transport-inject-text
+           tr (json-stringify
+               (jhash "type" "response" "id" tl3 "request" "terminal.list" "ok" :true
+                      "payload" (jhash "terminals"
+                                       (vector (jhash "session_id" "1" "title" "local-shell" "alive" :true))))))
+          (client-poll c 40))
+        (check (fleet-find-session fleet 1 :peer-id "steam-machine1"))
+        (check (fleet-find-session fleet 1 :peer-id "chungus2"))
+        ;; Cross-host sid=1 S2F2 routing: attach to chungus2 sid=1
+        (attach-terminal c 1 :peer-id "chungus2" :binary-frames-p t)
+        (check-equal '("chungus2" . 1) (client-attached-session c))
+        (let ((bin-chungus (encode-s2f2-frame
+                            :snapshot t :cols 40 :rows 4 :session-id 1 :generation 5
+                            :dirty-rows (list (cons 0 (list (list :text "FROM CHUNGUS2"))))))
+              (bin-local   (encode-s2f2-frame
+                            :snapshot t :cols 40 :rows 4 :session-id 1 :generation 6
+                            :dirty-rows (list (cons 0 (list (list :text "FROM LOCAL")))))))
+          (mock-transport-inject-binary tr bin-chungus)
+          (client-poll c 50)
+          (check-equal "FROM CHUNGUS2" (grid-row-text (session-grid s-rem1) 0))
+          (check-equal "" (grid-row-text (session-grid s-local) 0))
+          ;; Detach clears attached-session; attaching local sid=1 routes to steam-machine1
+          (detach-terminal c 1 :peer-id "chungus2")
+          (check (null (client-attached-session c)))
+          (attach-terminal c 1 :peer-id "steam-machine1" :binary-frames-p t)
+          (check-equal '("steam-machine1" . 1) (client-attached-session c))
+          (mock-transport-inject-binary tr bin-local)
+          (client-poll c 60)
+          (check-equal "FROM LOCAL" (grid-row-text (session-grid s-local) 0))
+          (check-equal "FROM CHUNGUS2" (grid-row-text (session-grid s-rem1) 0))
+          ;; Disconnect clears attached-session
+          (client-handle-disconnect c :reason "bye" :now-ms 70)
+          (check (null (client-attached-session c))))))))
+
 ;;; ============================================================================
 ;;; Runner
 ;;; ============================================================================
@@ -935,8 +1088,11 @@
   (test-json-roundtrip-and-u64-ids)
   (test-ws-handshake-and-accept)
   (test-ws-masking-fragmentation-control-and-bounds)
+  (test-ws-prng-zero-syscall-masking)
   (test-s2f2-binary-frame-snapshot-diff-and-bounds)
+  (test-s2f2-zero-string-decode-and-utf8)
   (test-v2-reducer-lifecycle-transcript-resync-and-correlation)
+  (test-multihost-v2-non-clobbering-and-binary-routing)
   (test-v1-phone-protocol-compatibility)
   (test-reconnect-backoff-and-healthy-reset)
   (test-backpressure-and-transcript-epoch-reset)

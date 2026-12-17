@@ -248,19 +248,74 @@
   (sb-ext:string-to-octets str :external-format :utf-8))
 
 ;;; ============================================================================
-;;; Entropy / Random Bytes (safe at runtime; never read at dump time)
+;;; Entropy / Zero-Syscall Masking PRNG (lazy runtime seed; never read at dump time)
 ;;; ============================================================================
 
+(defvar *ws-prng-state* nil
+  "Lazy runtime-seeded 32-bit xorshift PRNG state for RFC 6455 masking.
+Initialized to NIL at load/dump time and seeded once from /dev/urandom on first runtime use.")
+
+(defun %ws-reset-prng-on-save ()
+  (setf *ws-prng-state* nil))
+
+#+sbcl
+(pushnew '%ws-reset-prng-on-save sb-ext:*save-hooks*)
+
+(defun %ws-seed-prng ()
+  "Seed *WS-PRNG-STATE* once at runtime from /dev/urandom, with time fallback."
+  (let ((seed 0))
+    (ignore-errors
+      (with-open-file (in "/dev/urandom" :element-type '(unsigned-byte 8) :direction :input)
+        (let ((b0 (read-byte in nil nil))
+              (b1 (read-byte in nil nil))
+              (b2 (read-byte in nil nil))
+              (b3 (read-byte in nil nil)))
+          (when (and b0 b1 b2 b3)
+            (setf seed (logior (ash b0 24) (ash b1 16) (ash b2 8) b3))))))
+    (when (zerop seed)
+      (setf seed (logand (logxor (get-universal-time)
+                                 (ash (get-internal-real-time) 7)
+                                 #x9E3779B9)
+                         #xFFFFFFFF)))
+    (when (zerop seed)
+      (setf seed #x6D2B79F5))
+    (setf *ws-prng-state* seed)))
+
+(defun %ws-next-u32 ()
+  "Advance *WS-PRNG-STATE* via Marsaglia xorshift32 (zero file I/O after one-time seed)."
+  (let ((x (or *ws-prng-state* (%ws-seed-prng))))
+    (setf x (logand (logxor x (logand (ash x 13) #xFFFFFFFF)) #xFFFFFFFF))
+    (setf x (logxor x (ash x -17)))
+    (setf x (logand (logxor x (logand (ash x 5) #xFFFFFFFF)) #xFFFFFFFF))
+    (when (zerop x)
+      (setf x #x6D2B79F5))
+    (setf *ws-prng-state* x)
+    x))
+
 (defun %ws-random-bytes (n)
+  "Generate N pseudo-random octets using the zero-syscall runtime-seeded xorshift32 PRNG."
+  (let ((buf (make-array n :element-type '(unsigned-byte 8)))
+        (i 0))
+    (loop while (< i n) do
+      (let ((w (%ws-next-u32)))
+        (when (< i n) (setf (aref buf i) (ldb (byte 8 24) w)) (incf i))
+        (when (< i n) (setf (aref buf i) (ldb (byte 8 16) w)) (incf i))
+        (when (< i n) (setf (aref buf i) (ldb (byte 8 8) w))  (incf i))
+        (when (< i n) (setf (aref buf i) (ldb (byte 8 0) w))  (incf i))))
+    buf))
+
+(defun %ws-handshake-random-bytes (n)
+  "Generate N random octets for WebSocket handshake nonces (/dev/urandom or re-mixed PRNG)."
   (let ((buf (make-array n :element-type '(unsigned-byte 8))))
     (or (ignore-errors
           (with-open-file (in "/dev/urandom" :element-type '(unsigned-byte 8) :direction :input)
             (let ((got (read-sequence buf in)))
               (when (= got n) buf))))
-        (progn
-          (dotimes (i n)
-            (setf (aref buf i) (random 256)))
-          buf))))
+        (let* ((st (or *ws-prng-state* (%ws-seed-prng)))
+               (mix (logand (logxor st (get-universal-time) (ash (get-internal-real-time) 5))
+                            #xFFFFFFFF)))
+          (setf *ws-prng-state* (if (zerop mix) #x6D2B79F5 mix))
+          (%ws-random-bytes n)))))
 
 ;;; ============================================================================
 ;;; RFC 6455 HTTP/1.1 Upgrade Handshake Generator & Verifier
@@ -300,7 +355,7 @@ Never allows query-string tokens on side2.v2 (always uses Authorization: Bearer)
     (error 'side2-protocol-error
            :host host
            :reason "query-string token is forbidden on side2.v2; use Authorization: Bearer header"))
-  (let* ((k (or key (base64-encode (%ws-random-bytes 16))))
+  (let* ((k (or key (base64-encode (%ws-handshake-random-bytes 16))))
          (expected (ws-expected-accept k))
          (host-hdr (if port (format nil "~A:~D" host port) host))
          (crlf (format nil "~C~C" #\Return #\Newline))
@@ -462,15 +517,37 @@ Client frames MUST always be masked (MASK defaults to T, even on AF_UNIX sockets
              (setf (aref out (+ pos i)) (ldb (byte 8 (* 8 (- 7 i))) plen)))
            (incf pos 8))))
       (if mask
-          (let ((mkey (or mask-key (%ws-random-bytes 4))))
-            (unless (and (typep mkey '(array (unsigned-byte 8) (*))) (= (length mkey) 4))
-              (error 'side2-protocol-error :reason "mask-key must be 4 octets"))
-            (dotimes (i 4)
-              (setf (aref out (+ pos i)) (aref mkey i)))
-            (incf pos 4)
-            (dotimes (i plen)
-              (setf (aref out (+ pos i))
-                    (logxor (aref payload i) (aref mkey (logand i 3))))))
+          (if mask-key
+              (progn
+                (unless (and (typep mask-key '(array (unsigned-byte 8) (*))) (= (length mask-key) 4))
+                  (error 'side2-protocol-error :reason "mask-key must be 4 octets"))
+                (let ((m0 (aref mask-key 0))
+                      (m1 (aref mask-key 1))
+                      (m2 (aref mask-key 2))
+                      (m3 (aref mask-key 3)))
+                  (setf (aref out pos)       m0
+                        (aref out (+ pos 1)) m1
+                        (aref out (+ pos 2)) m2
+                        (aref out (+ pos 3)) m3)
+                  (incf pos 4)
+                  (dotimes (i plen)
+                    (let ((m (case (logand i 3) (0 m0) (1 m1) (2 m2) (3 m3))))
+                      (setf (aref out (+ pos i))
+                            (logxor (aref payload i) m))))))
+              (let* ((w (%ws-next-u32))
+                     (m0 (ldb (byte 8 24) w))
+                     (m1 (ldb (byte 8 16) w))
+                     (m2 (ldb (byte 8 8) w))
+                     (m3 (ldb (byte 8 0) w)))
+                (setf (aref out pos)       m0
+                      (aref out (+ pos 1)) m1
+                      (aref out (+ pos 2)) m2
+                      (aref out (+ pos 3)) m3)
+                (incf pos 4)
+                (dotimes (i plen)
+                  (let ((m (case (logand i 3) (0 m0) (1 m1) (2 m2) (3 m3))))
+                    (setf (aref out (+ pos i))
+                          (logxor (aref payload i) m))))))
           (replace out payload :start1 pos))
       out)))
 

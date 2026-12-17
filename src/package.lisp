@@ -251,6 +251,7 @@
    #:client-needs-resync-p
    #:client-resync-reason
    #:client-pending-count
+   #:client-attached-session
    #:client-connect
    #:client-disconnect
    #:client-poll
