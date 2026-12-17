@@ -597,7 +597,9 @@
         (setf pos (1+ nl))))
     nil))
 
-(defun %serve-one-ws-client (client-sock &key (subprotocol +ws-subprotocol-v2+) seen-masked-box seen-pong-box)
+(defun %serve-one-ws-client (client-sock &key (subprotocol +ws-subprotocol-v2+)
+                                               seen-masked-box seen-pong-box
+                                               seen-auth-box seen-req-line-box)
   (unwind-protect
        (let* ((req-bytes (%sock-read-until client-sock
                                            (lambda (b)
@@ -605,11 +607,16 @@
                                                (and (>= l 4)
                                                     (search #(13 10 13 10) b))))))
               (req-str (sb-ext:octets-to-string req-bytes :external-format :latin-1))
+              (first-cr (or (position #\Return req-str) (length req-str)))
+              (req-line (subseq req-str 0 first-cr))
+              (auth-hdr (%extract-header-value req-str "Authorization"))
               (key (%extract-header-value req-str "Sec-WebSocket-Key"))
               (accept (ws-expected-accept key))
               (crlf (format nil "~C~C" #\Return #\Newline))
               (resp (format nil "HTTP/1.1 101 Switching Protocols~AUpgrade: websocket~AConnection: Upgrade~ASec-WebSocket-Accept: ~A~ASec-WebSocket-Protocol: ~A~A~A"
                             crlf crlf crlf accept crlf subprotocol crlf crlf)))
+         (when seen-req-line-box (setf (car seen-req-line-box) req-line))
+         (when seen-auth-box (setf (car seen-auth-box) auth-hdr))
          (%sock-send-all client-sock (sb-ext:string-to-octets resp :external-format :latin-1))
          ;; 1) Send Welcome frame
          (let ((welcome (json-stringify
@@ -723,8 +730,11 @@
       (side2-transport-error (e)
         (check-equal :tls-unavailable (side2-transport-error-kind e)))))
   ;; 2) Happy-Eyeballs race: first endpoint is closed port, second is live loopback WS server
+  ;;    Verifies Authorization: Bearer <token> header emission and zero query-string tokens on v2!
   (let* ((closed-sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
          (live-sock   (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
+         (seen-auth (list nil))
+         (seen-req-line (list nil))
          (server-thread nil))
     (setf (sb-bsd-sockets:sockopt-reuse-address live-sock) t)
     (unwind-protect
@@ -742,11 +752,13 @@
                      (sb-thread:make-thread
                       (lambda ()
                         (let ((cs (sb-bsd-sockets:socket-accept live-sock)))
-                          (%serve-one-ws-client cs :subprotocol +ws-subprotocol-v2+)))
+                          (%serve-one-ws-client cs :subprotocol +ws-subprotocol-v2+
+                                                :seen-auth-box seen-auth
+                                                :seen-req-line-box seen-req-line)))
                       :name "cl-side2-test-tcp-server"))
                (let* ((tr (make-ws-tcp-transport
-                           :urls (list (format nil "ws://127.0.0.1:~D/v2" dead-port)
-                                       (format nil "ws://127.0.0.1:~D/v2" live-port))
+                           :url (format nil "ws://127.0.0.1:~D/v2,ws://127.0.0.1:~D/v2" dead-port live-port)
+                           :token "scoped-v2-mesh-token"
                            :subprotocol +ws-subprotocol-v2+
                            :stagger-ms 40))
                       (c (make-client :transport tr :protocol :v2))
@@ -762,10 +774,117 @@
                      (sleep 0.01)))
                  (check rpc-done "Happy-Eyeballs winner must complete handshake and RPC")
                  (check-equal live-port (ws-endpoint-port (tcp-transport-winner-endpoint tr)))
+                 (check-equal "Bearer scoped-v2-mesh-token" (car seen-auth)
+                              "ws-tcp must emit Authorization: Bearer on side2.v2 upgrade")
+                 (check-equal "GET /v2 HTTP/1.1" (car seen-req-line)
+                              "ws-tcp must NEVER put token in query string on side2.v2")
                  (client-disconnect c)))))
       (when server-thread (ignore-errors (sb-thread:join-thread server-thread :timeout 2)))
       (when closed-sock (ignore-errors (sb-bsd-sockets:socket-close closed-sock)))
-      (ignore-errors (sb-bsd-sockets:socket-close live-sock)))))
+      (ignore-errors (sb-bsd-sockets:socket-close live-sock))))
+  ;; 3) Reject query-string tokens on side2.v2 (in both ws-build-handshake-request and make-ws-tcp-transport)
+  (check-signals side2-protocol-error
+    (ws-build-handshake-request :path "/v2?token=leak" :host "127.0.0.1" :subprotocol +ws-subprotocol-v2+))
+  (check-signals side2-protocol-error
+    (make-ws-tcp-transport :url "ws://127.0.0.1:8786/v2?token=leak" :subprotocol +ws-subprotocol-v2+))
+  ;; 4) Multi-endpoint comma-separated URL parsing (LAN + Tailscale)
+  (let ((eps (parse-ws-urls "ws://192.168.1.32:8786/v2, ws://100.96.43.31:8786/v2")))
+    (check-equal 2 (length eps))
+    (check-equal "192.168.1.32" (ws-endpoint-host (first eps)))
+    (check-equal 8786 (ws-endpoint-port (first eps)))
+    (check-equal "/v2" (ws-endpoint-path (first eps)))
+    (check-equal "100.96.43.31" (ws-endpoint-host (second eps)))
+    (check-equal "/v2" (ws-endpoint-path (second eps)))))
+
+(deftest test-flat-shells-legacy-split-skip-and-shell-rpcs
+  (let* ((tr (make-mock-transport :subprotocol +ws-subprotocol-v2+))
+         (c (make-client :transport tr :protocol :v2)))
+    (client-connect c)
+    (client-poll c 100)
+    ;; Welcome with flat "shells" tab AND legacy "panes" tab containing an is_split node
+    (mock-transport-inject-text
+     tr
+     (json-stringify
+      (jhash "type" "welcome"
+             "protocol" 2
+             "peer_id" "steam-machine1"
+             "daemon_id" "12"
+             "epoch" "3"
+             "cursor" "50"
+             "spaces" (vector (jhash "space_id" "1" "name" "mesh" "cwd" "/src"))
+             "tabs" (vector
+                     ;; Flat shells format with explicit active_shell_index + active_session_id
+                     (jhash "tab_id" "10" "space_id" "1" "title" "dev"
+                            "active_shell_index" 1
+                            "active_session_id" "9007199254741002"
+                            "shells" (vector
+                                      (jhash "kind" "terminal" "session_id" "9007199254741001" "name" "build" "harness" "shell")
+                                      (jhash "kind" "terminal" "session_id" "9007199254741002" "pane_name" "agent" "harness" "claude")))
+                     ;; Legacy panes format with is_split internal node that MUST be skipped
+                     (jhash "tab_id" "11" "space_id" "1" "title" "legacy"
+                            "active_shell_index" 0
+                            "panes" (vector
+                                     (jhash "is_split" :true "vertical" :true "first" 1 "second" 2)
+                                     (jhash "is_split" :false "kind" "terminal" "session_id" "201" "pane_name" "left")
+                                     (jhash "kind" "terminal" "session_id" "202" "pane_name" "right"))))
+             "terminals" (vector
+                          (jhash "session_id" "9007199254741001" "space_id" "1" "tab_id" "10" "alive" :true)
+                          (jhash "session_id" "9007199254741002" "space_id" "1" "tab_id" "10" "alive" :true)
+                          (jhash "session_id" "201" "space_id" "1" "tab_id" "11" "alive" :true)
+                          (jhash "session_id" "202" "space_id" "1" "tab_id" "11" "alive" :true))
+             "questions" (vector))))
+    (client-poll c 110)
+    (let* ((f (client-fleet c))
+           (tb10 (fleet-find-tab f 10))
+           (tb11 (fleet-find-tab f 11)))
+      (check tb10)
+      (check-equal 2 (length (tab-shells tb10)))
+      ;; tab-panes remains an exact compatibility alias for tab-shells
+      (check (eq (tab-shells tb10) (tab-panes tb10)))
+      (check-equal "build" (pane-name (first (tab-shells tb10))))
+      (check-equal "agent" (pane-name (second (tab-shells tb10))))
+      (check-equal 1 (tab-active-shell-index tb10))
+      (check-equal 9007199254741002 (tab-active-session-id tb10))
+      ;; Legacy split node skipped cleanly; active-session-id derived from active-shell-index=0
+      (check tb11)
+      (check-equal 2 (length (tab-shells tb11)) "is_split entry must be skipped")
+      (check-equal 201 (pane-session-id (first (tab-shells tb11))))
+      (check-equal 202 (pane-session-id (second (tab-shells tb11))))
+      (check-equal 201 (tab-active-session-id tb11))
+      ;; add-shell & select-shell RPC payloads in v2 (decimal string IDs)
+      (mock-transport-clear-sent tr)
+      (add-shell c 10 :name "logs" :cwd "/var/log" :command "tail -f" :cols 100 :rows 30 :host "steam-machine1")
+      (let ((rid-sel (select-shell c 10 :session-id 9007199254741001 :index 0 :host "steam-machine1")))
+        (let* ((m-add (json-parse (cdr (mock-transport-pop-sent tr))))
+               (m-sel (json-parse (cdr (mock-transport-pop-sent tr)))))
+          (check-equal "tab.add_shell" (jget m-add "type"))
+          (check-equal "10" (jget m-add "tab_id"))
+          (check-equal "logs" (jget m-add "name"))
+          (check-equal "/var/log" (jget m-add "cwd"))
+          (check-equal "tail -f" (jget m-add "command"))
+          (check-equal 100 (jget m-add "cols"))
+          (check-equal 30 (jget m-add "rows"))
+          (check-equal "steam-machine1" (jget m-add "host"))
+          (check-equal "tab.select_shell" (jget m-sel "type"))
+          (check-equal "10" (jget m-sel "tab_id"))
+          (check-equal "9007199254741001" (jget m-sel "session_id"))
+          (check-equal 0 (jget m-sel "index"))
+          (check-equal "steam-machine1" (jget m-sel "host")))
+        ;; Response to tab.select_shell updates tab-active-session-id and tab-active-shell-index
+        (mock-transport-inject-text
+         tr (json-stringify (jhash "type" "response" "id" rid-sel "request" "tab.select_shell" "ok" :true
+                                   "result" (jhash "tab_id" "10" "active_shell_index" 0
+                                                   "active_session_id" "9007199254741001"))))
+        (client-poll c 120)
+        (check-equal 0 (tab-active-shell-index tb10))
+        (check-equal 9007199254741001 (tab-active-session-id tb10)))
+      ;; Non-idempotent add-shell reports :outcome-unknown on disconnect
+      (let ((add-err nil))
+        (add-shell c 10 :name "wip" :on-error (lambda (e) (setf add-err e)))
+        (mock-transport-inject-close tr :code 1006 :reason "drop")
+        (client-poll c 130)
+        (check (typep add-err 'side2-rpc-error))
+        (check-equal :outcome-unknown (side2-rpc-error-outcome add-err))))))
 
 (deftest test-backpressure-and-transcript-epoch-reset
   ;; Bounded send queue raises side2-backpressure-error
@@ -821,6 +940,7 @@
   (test-v1-phone-protocol-compatibility)
   (test-reconnect-backoff-and-healthy-reset)
   (test-backpressure-and-transcript-epoch-reset)
+  (test-flat-shells-legacy-split-skip-and-shell-rpcs)
   (test-ws-unix-transport-end-to-end)
   (test-ws-tcp-fail-closed-tls-and-happy-eyeballs)
   (format t "~&~%Summary: ~D passed, ~D failed~%" *pass-count* *fail-count*)

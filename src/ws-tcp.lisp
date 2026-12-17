@@ -46,6 +46,34 @@
             (values (string-trim "[]" hostport) default-port))
       (make-ws-endpoint :host host :port port :path path :tls-p tls-p))))
 
+(defun parse-ws-urls (spec)
+  "Parse a URL string (single or comma/whitespace-separated) or list of URL strings / WS-ENDPOINT structs
+into a list of WS-ENDPOINT structs."
+  (labels ((split-str (s)
+             (let ((out nil)
+                   (len (length s))
+                   (start 0))
+               (loop while (< start len) do
+                 (let ((sep (position-if (lambda (c) (member c '(#\, #\Space #\Tab #\Return #\Newline)))
+                                         s :start start)))
+                   (let ((part (subseq s start (or sep len))))
+                     (when (> (length part) 0)
+                       (push (parse-ws-url part) out)))
+                   (if sep
+                       (setf start (1+ sep))
+                       (return))))
+               (nreverse out))))
+    (cond
+      ((null spec) nil)
+      ((typep spec 'ws-endpoint) (list spec))
+      ((stringp spec) (split-str spec))
+      ((listp spec)
+       (loop for item in spec
+             nconc (parse-ws-urls item)))
+      (t
+       (error 'side2-transport-error :kind :config
+              :reason (format nil "unsupported WS endpoint spec: ~S" spec))))))
+
 (defstruct (%tcp-attempt (:constructor %make-tcp-attempt))
   (id 0 :type integer)
   (generation 0 :type integer)
@@ -84,11 +112,17 @@
   "Construct an AF_INET WebSocket transport with Happy-Eyeballs multi-endpoint racing.
 Supply :URL, :URLS, or :ENDPOINTS (list of WS-ENDPOINT).
 If any endpoint uses TLS (wss:// or :tls-p t) and :TLS-WRAPPER is NIL, connect FAILS CLOSED."
-  (let ((eps (append (when url (list (parse-ws-url url)))
-                     (mapcar #'parse-ws-url urls)
-                     endpoints)))
+  (let ((eps (append (parse-ws-urls url)
+                     (parse-ws-urls urls)
+                     (parse-ws-urls endpoints))))
     (when (null eps)
       (error 'side2-transport-error :kind :config :reason "ws-tcp-transport requires at least one endpoint"))
+    (when (and (stringp subprotocol) (string= subprotocol +ws-subprotocol-v2+))
+      (dolist (ep eps)
+        (when (%path-has-query-token-p (ws-endpoint-path ep))
+          (error 'side2-protocol-error
+                 :host (ws-endpoint-host ep)
+                 :reason "query-string token is forbidden on side2.v2; pass :token for Authorization: Bearer"))))
     (make-instance 'ws-tcp-transport
                    :endpoints eps
                    :subprotocol subprotocol

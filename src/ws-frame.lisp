@@ -266,6 +266,24 @@
 ;;; RFC 6455 HTTP/1.1 Upgrade Handshake Generator & Verifier
 ;;; ============================================================================
 
+(defun %path-has-query-token-p (path)
+  "Return T if HTTP request PATH contains a query-string token= parameter."
+  (let ((q (and (stringp path) (position #\? path))))
+    (when q
+      (let* ((qs (subseq path (1+ q)))
+             (len (length qs))
+             (pos 0))
+        (loop while (< pos len) do
+          (let* ((amp (position #\& qs :start pos))
+                 (end (or amp len))
+                 (eq-pos (position #\= qs :start pos :end end))
+                 (key (subseq qs pos (or eq-pos end))))
+            (when (string-equal key "token")
+              (return-from %path-has-query-token-p t))
+            (if amp
+                (setf pos (1+ amp))
+                (return nil))))))))
+
 (defun ws-build-handshake-request (&key (path "/v2")
                                         (host "localhost")
                                         port
@@ -274,7 +292,14 @@
                                         extra-headers
                                         key)
   "Build an RFC 6455 client HTTP/1.1 Upgrade request.
-Returns (values request-octets key-b64 expected-accept)."
+Returns (values request-octets key-b64 expected-accept).
+Never allows query-string tokens on side2.v2 (always uses Authorization: Bearer)."
+  (when (and (stringp subprotocol)
+             (string= subprotocol +ws-subprotocol-v2+)
+             (%path-has-query-token-p path))
+    (error 'side2-protocol-error
+           :host host
+           :reason "query-string token is forbidden on side2.v2; use Authorization: Bearer header"))
   (let* ((k (or key (base64-encode (%ws-random-bytes 16))))
          (expected (ws-expected-accept k))
          (host-hdr (if port (format nil "~A:~D" host port) host))

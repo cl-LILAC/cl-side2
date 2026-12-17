@@ -147,7 +147,10 @@
    #:tab-title
    #:tab-pinned
    #:tab-labels
+   #:tab-shells
    #:tab-panes
+   #:tab-active-shell-index
+   #:tab-active-session-id
 
    #:side2-pane
    #:pane-kind
@@ -270,6 +273,8 @@
    #:create-tab
    #:rename-tab
    #:close-tab
+   #:add-shell
+   #:select-shell
    #:attach-terminal
    #:detach-terminal
    #:send-input
@@ -313,5 +318,6 @@
    #:ws-endpoint-expected-pin
    #:tcp-transport-winner-endpoint
    #:parse-ws-url
+   #:parse-ws-urls
    #:default-side2-ws-unix-path
    #:monotonic-ms))

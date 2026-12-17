@@ -121,7 +121,7 @@
                  :kind (or (jget obj "kind") "terminal")
                  :session-id (%jget-u64 obj "session_id" nil)
                  :buffer-id (%jget-u64 obj "buffer_id" nil)
-                 :pane-name (or (jget obj "pane_name") "")
+                 :pane-name (or (jget obj "pane_name") (jget obj "name") "")
                  :harness (or (jget obj "harness") "")
                  :cwd (or (jget obj "cwd") "")))
 
@@ -185,7 +185,14 @@
          (k (%entity-key pid tid))
          (existing (gethash k (fleet-tabs fleet)))
          (tb (or existing (make-instance 'side2-tab :peer-id pid :tab-id tid :daemon-id did)))
-         (panes-vec (jget obj "panes")))
+         (shells-raw (jget obj "shells"))
+         (panes-raw (jget obj "panes"))
+         (shells-vec (cond
+                       ((vectorp shells-raw) shells-raw)
+                       ((vectorp panes-raw) panes-raw)
+                       (t nil)))
+         (has-active-idx nil)
+         (has-active-sid nil))
     (when (jget obj "space_id")
       (setf (tab-space-id tb) (%jget-u64 obj "space_id" 0)))
     (when (stringp (jget obj "title"))
@@ -194,11 +201,34 @@
       (when found (setf (tab-pinned tb) (jtruthy p))))
     (when (hash-table-p (jget obj "labels"))
       (setf (tab-labels tb) (%ht-to-alist (jget obj "labels"))))
-    (when (vectorp panes-vec)
-      (setf (tab-panes tb)
-            (loop for p across panes-vec
-                  when (hash-table-p p)
+    (when (vectorp shells-vec)
+      (setf (tab-shells tb)
+            (loop for p across shells-vec
+                  when (and (hash-table-p p)
+                            (not (jtruthy (jget p "is_split"))))
                     collect (%parse-pane-obj p))))
+    (multiple-value-bind (aidx found) (gethash "active_shell_index" obj)
+      (when (and found (integerp aidx) (>= aidx 0))
+        (setf (tab-active-shell-index tb) aidx
+              has-active-idx t)))
+    (multiple-value-bind (asid found) (gethash "active_session_id" obj)
+      (when found
+        (setf has-active-sid t
+              (tab-active-session-id tb)
+              (if (or (null asid) (eq asid :null))
+                  nil
+                  (parse-u64-id asid)))))
+    ;; Reconcile active-shell-index <-> active-session-id when only one is provided
+    (let ((shells (tab-shells tb)))
+      (cond
+        ((and has-active-sid (not has-active-idx) (tab-active-session-id tb) shells)
+         (let ((pos (position (tab-active-session-id tb) shells :key #'pane-session-id :test #'eql)))
+           (when pos (setf (tab-active-shell-index tb) pos))))
+        ((and (not has-active-sid) shells)
+         (let* ((idx (tab-active-shell-index tb))
+                (pane (and (integerp idx) (<= 0 idx) (< idx (length shells)) (nth idx shells))))
+           (when (and pane (pane-session-id pane))
+             (setf (tab-active-session-id tb) (pane-session-id pane)))))))
     (setf (gethash k (fleet-tabs fleet)) tb)
     tb))
 
@@ -353,8 +383,8 @@
       (loop for tb across tabs
             when (hash-table-p tb)
               do (let ((tab (%upsert-tab fleet tb peer-id daemon-id)))
-                   ;; Propagate tab/pane association onto matching sessions
-                   (dolist (pane (tab-panes tab))
+                   ;; Propagate tab/shell association onto matching sessions
+                   (dolist (pane (tab-shells tab))
                      (when (pane-session-id pane)
                        (let ((s (fleet-find-session fleet (pane-session-id pane)
                                                     :peer-id (tab-peer-id tab))))
@@ -684,6 +714,18 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
                  (setf (session-scrollback-total s) (or (jget res "total") 0)
                        (session-scrollback-start s) (or (jget res "start_row") 0)
                        (session-scrollback-rows s) rows))))))
+        ((string= req-name "tab.select_shell")
+         (when (hash-table-p res)
+           (let* ((tid-raw (jget res "tab_id"))
+                  (tid (when tid-raw (parse-u64-id tid-raw)))
+                  (tab (when tid (fleet-find-tab fleet tid :peer-id default-peer))))
+             (when tab
+               (when (integerp (jget res "active_shell_index"))
+                 (setf (tab-active-shell-index tab) (jget res "active_shell_index")))
+               (when (jget res "active_session_id")
+                 (setf (tab-active-session-id tab) (%jget-u64 res "active_session_id" (tab-active-session-id tab))))
+               (when (jget res "session_id")
+                 (setf (tab-active-session-id tab) (%jget-u64 res "session_id" (tab-active-session-id tab))))))))
         ((string= req-name "resume")
          (when (hash-table-p res)
            (%update-continuity client res)))))
@@ -730,6 +772,14 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
       (t
        (%emit-client-event client :unknown-message msg)))))
 
+(defun %find-session-any-peer (fleet sid)
+  (maphash (lambda (k v)
+             (declare (ignore k))
+             (when (= (session-id v) sid)
+               (return-from %find-session-any-peer v)))
+           (fleet-sessions fleet))
+  nil)
+
 (defun client-handle-binary-frame (client octets)
   "Decode an S2F2 binary WebSocket frame and apply it to the matching session's preallocated grid."
   (when (< (length octets) 32)
@@ -738,6 +788,7 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
          (fleet (client-fleet client))
          (peer (fleet-default-peer-id fleet))
          (s (or (fleet-find-session fleet sid :peer-id peer)
+                (%find-session-any-peer fleet sid)
                 (%upsert-session fleet (jhash "peer_id" peer "session_id" sid) peer))))
     (multiple-value-bind (grid snap-p frame-sid gen)
         (decode-s2f2-frame octets (session-grid s))
@@ -930,6 +981,28 @@ If disconnected, fails immediately with :not-sent (never queues mutations across
                        (list "tab_id" (%encode-wire-id client tab-id))
                        :non-idempotent-p t
                        :peer-id peer-id :on-success on-success :on-error on-error))
+
+(defun add-shell (client tab-id &key name cwd command cols rows host peer-id on-success on-error)
+  "Add a new shell inside existing TAB-ID via tab.add_shell."
+  (client-send-request client "tab.add_shell"
+                       (list "tab_id" (%encode-wire-id client tab-id)
+                             "name" name
+                             "cwd" cwd
+                             "command" command
+                             "cols" cols
+                             "rows" rows)
+                       :non-idempotent-p t
+                       :peer-id (or host peer-id)
+                       :on-success on-success :on-error on-error))
+
+(defun select-shell (client tab-id &key session-id index host peer-id on-success on-error)
+  "Select the active shell inside TAB-ID via tab.select_shell (by SESSION-ID and/or INDEX)."
+  (client-send-request client "tab.select_shell"
+                       (list "tab_id" (%encode-wire-id client tab-id)
+                             "session_id" (when session-id (%encode-wire-id client session-id))
+                             "index" index)
+                       :peer-id (or host peer-id)
+                       :on-success on-success :on-error on-error))
 
 (defun attach-terminal (client session-id &key (sizing-policy "desktop-primary")
                                                cols rows binary-frames-p
