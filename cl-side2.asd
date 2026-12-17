@@ -15,6 +15,7 @@
      (:file "frame-binary")
      (:file "model")
      (:file "client")
+     (:file "desktop")
      (:file "mock-transport")))))
 
 (asdf:defsystem "cl-side2/transport"

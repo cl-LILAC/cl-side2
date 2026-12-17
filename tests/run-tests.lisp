@@ -1102,9 +1102,64 @@
 ;;; Runner
 ;;; ============================================================================
 
+(deftest test-desktop-protocol
+  (let* ((tr (make-mock-transport :auto-open-p t))
+         (c (make-client :transport tr :single-peer-p t)))
+    (client-connect c)
+    (client-poll c)
+    (flet ((sent () (json-parse (cdr (car (last (mock-transport-sent-messages tr)))))))
+      (client-handle-text-message c (json-stringify
+                                     (jhash "type" "welcome" "peer_id" "hub" "desktop" :true)))
+      (check (client-desktop-p c))
+      (answer-question c 51 2 :cancel t)
+      (check-equal "prompt.answer" (jget (sent) "type"))
+      (check-equal -1 (jget (sent) "option_index"))
+      (check (plusp (length (jget (sent) "request_id"))))
+      (select-tab c 123 456)
+      (check-equal "456" (jget (sent) "tab_id"))
+      (check-equal "123" (jget (sent) "space_id"))
+      (update-tab c 456 17 (vector (jhash "origin" 0)) 0 :pinned :false)
+      (check-equal "17" (jget (sent) "workspace_rev"))
+      (check (not (jtruthy (jget (sent) "pinned"))))
+      (review-request c :resolve :buffer-id 3 :proposal-id 8 :index 0 :accept nil)
+      (check-equal "buffer.resolve" (jget (sent) "type"))
+      (check-equal "8" (jget (sent) "proposal_id"))
+      (let ((id (create-shell-tab c 5 :title "work" :argv '("tool" "two words"))))
+        (check-equal "terminal.create" (jget (sent) "type"))
+        (check-equal "two words" (aref (jget (sent) "argv") 1))
+        (client-handle-text-message c (json-stringify
+                                       (jhash "type" "response" "id" id "ok" :true
+                                              "payload" (jhash "session_id" "99"))))
+        (check-equal "tab.create" (jget (sent) "type"))
+        (check-equal "99" (jget (sent) "session_id"))))
+    (client-disconnect c)))
+
+(deftest test-bound-fleet-projection
+  (dolist (peer '(nil "peer"))
+    (let* ((tr (make-mock-transport :auto-open-p t))
+           (c (make-client :transport tr :single-peer-p t :target-peer peer))
+           (fleet (client-fleet c)))
+      (client-connect c)
+      (client-poll c)
+      (client-handle-text-message c (json-stringify
+                                     (jhash "type" "welcome" "peer_id" "hub"
+                                            "terminals" (vector (jhash "session_id" "42")))))
+      (when peer (check (null (fleet-list-sessions fleet))))
+      (dolist (host '("hub" "peer"))
+        (client-handle-text-message
+         c (json-stringify (jhash "type" "event" "event" "terminal.created" "host" host
+                                  "payload" (jhash "session_id" "42")))))
+      (check-equal 1 (length (fleet-list-sessions fleet)))
+      (check-equal (or peer "hub") (session-peer-id (first (fleet-list-sessions fleet))))
+      (send-input c 42 "x")
+      (check-equal peer (jget (json-parse (cdr (first (mock-transport-sent-messages tr)))) "host"))
+      (client-disconnect c))))
+
 (defun run-all-tests ()
   (setf *pass-count* 0 *fail-count* 0)
   (format t "~&=== cl-side2 Pure-CL Test Suite ===~%")
+  (test-desktop-protocol)
+  (test-bound-fleet-projection)
   (test-json-roundtrip-and-u64-ids)
   (test-ws-handshake-and-accept)
   (test-ws-masking-fragmentation-control-and-bounds)

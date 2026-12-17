@@ -132,6 +132,11 @@
         ((integerp n) n)
         (t :again)))))
 
+;; A plain SB-UNIX:UNIX-READ call boxes the buffer address on each
+;; nonblocking read. Pass it directly to read(2) while the vector is pinned.
+(sb-alien:define-alien-routine ("read" %read-socket) sb-alien:long
+  (fd sb-alien:int) (buffer sb-alien:unsigned-long) (size sb-alien:unsigned-long))
+
 (defun %tr-raw-read (tr scratch)
   "Read non-blockingly into SCRATCH. Returns (values count status) where status is :OK, :AGAIN, or :EOF."
   (let ((rfn (%tr-read-fn tr)))
@@ -140,20 +145,18 @@
   (let ((sock (%tr-socket tr)))
     (unless sock
       (return-from %tr-raw-read (values 0 :eof)))
-    (handler-case
-        (multiple-value-bind (buf len)
-            (sb-bsd-sockets:socket-receive sock scratch (length scratch)
-                                           :element-type '(unsigned-byte 8))
-          (cond
-            ((null buf) (values 0 :again))
-            ((or (null len) (= len 0)) (values 0 :eof))
-            (t (values len :ok))))
-      (sb-bsd-sockets:try-again-error () (values 0 :again))
-      (sb-bsd-sockets:interrupted-error () (values 0 :again))
-      (sb-bsd-sockets:socket-error (e)
-        (error 'side2-disconnected
-               :host (%tr-host-header tr)
-               :reason (format nil "socket read error: ~A" e))))))
+    ;; The receive buffer already belongs to the transport. Read straight
+    ;; into it, avoiding condition construction on every idle EAGAIN.
+    (sb-sys:with-pinned-objects (scratch)
+      (let ((n (%read-socket (sb-bsd-sockets:socket-file-descriptor sock)
+                             (sb-sys:sap-int (sb-sys:vector-sap scratch)) (length scratch))))
+        (cond ((zerop n) (values 0 :eof))
+              ((plusp n) (values n :ok))
+              (t (let ((errno (sb-alien:get-errno)))
+                   (if (or (= errno sb-unix:eagain) (= errno sb-unix:eintr))
+                       (values 0 :again)
+                       (error 'side2-disconnected :host (%tr-host-header tr)
+                              :reason (format nil "socket read failed (errno ~D)" errno))))))))))
 
 (defun %tr-flush-tx (tr)
   "Drain queued outbound bytes non-blockingly until queue is empty or socket would block."

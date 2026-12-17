@@ -16,6 +16,22 @@ Pure Common Lisp client library for SIDE2 (`side2.v2` and `side2.phone.v1`).
 - `cl-side2/transport` — `ws-socket-transport`, `ws-unix-transport` (`AF_UNIX`), and `ws-tcp-transport` (`AF_INET` + Happy-Eyeballs).
 - `cl-side2` — Umbrella system loading both core and transport.
 
+## Desktop clients
+
+Workbench uses the local v2 socket. With a daemon advertising `desktop`,
+`select-space`, `select-tab`, `update-tab`, `review-request`, `fleet-request`
+and `list-agents` expose the desktop operations. Use `create-shell-tab` to
+create a terminal and bind it to a new tab. If tab creation fails definitively,
+the helper requests cleanup of the newly created terminal.
+
+Pass `:target-peer` to `make-client` to bind one client to a peer through
+the local hub, or `:single-peer-p t` to isolate the hub's own sessions.
+For a unified fleet, leave both unset. `client-poll` accepts an optional
+binary consumer after the timestamp. Return true after applying a frame
+to a native grid to avoid decoding the same frame into the Lisp grid.
+`client-handle-message` accepts decoded JSON objects and `event-payload`
+returns the fields of direct or enveloped events.
+
 ## Running Tests
 
 ```sh

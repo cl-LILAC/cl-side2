@@ -255,7 +255,7 @@
    #:client-connect
    #:client-disconnect
    #:client-poll
-   #:client-handle-text-message
+   #:client-handle-message #:client-handle-text-message #:event-payload
    #:client-handle-binary-frame
    #:client-handle-disconnect
    #:client-send-request
@@ -268,9 +268,19 @@
    ;; High-level RPC Helpers
    #:list-terminals
    #:get-workspace
+   #:select-space
+   #:select-tab
+   #:update-tab
+   #:review-request
+   #:fleet-request
+   #:fetch-image
+   #:client-backoff #:client-next-req-id
+   #:client-target-peer
+   #:client-desktop-p
    #:create-space
    #:rename-space
    #:delete-space
+   #:create-shell-tab
    #:create-tab
    #:rename-tab
    #:close-tab
@@ -288,8 +298,11 @@
    #:close-terminal
    #:clear-flags
    #:read-scrollback
+   #:find-transcript #:tail-transcript
    #:subscribe-transcript
    #:unsubscribe-transcript
+   #:create-terminal
+   #:list-agents #:list-prompts
    #:answer-question
    #:send-resume
 

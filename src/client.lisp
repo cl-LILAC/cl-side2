@@ -29,6 +29,11 @@
 (defclass side2-client ()
   ((fleet            :initarg :fleet            :initform (make-instance 'side2-fleet) :accessor client-fleet)
    (transport        :initarg :transport        :initform nil  :accessor client-transport)
+   (single-peer-p    :initarg :single-peer-p :initform nil :reader single-peer-p)
+   (target-peer      :initarg :target-peer :initform nil :reader client-target-peer
+                     :documentation "Peer bound to this client, or NIL for the hub.")
+   (desktop-p        :initform nil :accessor client-desktop-p
+                     :documentation "Whether the daemon advertises local desktop operations.")
    (protocol         :initarg :protocol         :initform :v2  :accessor client-protocol) ; :v2 or :v1
    (connected-p      :initarg :connected-p      :initform nil  :accessor client-connected-p)
    (conn-generation  :initarg :conn-generation  :initform 0    :accessor client-conn-generation)
@@ -41,10 +46,12 @@
    (event-hook       :initarg :event-hook       :initform nil  :accessor client-event-hook)
    (backoff          :initarg :backoff          :initform (make-reconnect-backoff) :accessor client-backoff)))
 
-(defun make-client (&key transport (protocol :v2) event-hook backoff)
+(defun make-client (&key transport (protocol :v2) event-hook backoff target-peer single-peer-p)
   "Create a SIDE2-CLIENT with an explicit runtime TRANSPORT (or NIL for pure reducer use)."
   (make-instance 'side2-client
                  :transport transport
+                 :single-peer-p (or single-peer-p target-peer)
+                 :target-peer target-peer
                  :protocol protocol
                  :event-hook event-hook
                  :backoff (or backoff (make-reconnect-backoff))))
@@ -127,8 +134,8 @@
                  :session-id (%jget-u64 obj "session_id" nil)
                  :buffer-id (%jget-u64 obj "buffer_id" nil)
                  :pane-name (or (jget obj "pane_name") (jget obj "name") "")
-                 :harness (or (jget obj "harness") "")
-                 :cwd (or (jget obj "cwd") "")))
+                 :harness (or (jget obj "harness") (jget (jget obj "keep") "harness") "")
+                 :cwd (or (jget obj "cwd") (jget (jget obj "keep") "cwd") "")))
 
 (defun %upsert-host (fleet obj &optional default-peer-id)
   (let* ((pid (or (jget obj "peer_id")
@@ -146,8 +153,8 @@
       (setf (host-label h) (jget obj "label")))
     (when (and (zerop (length (host-label h))) (stringp (jget obj "host")))
       (setf (host-label h) (jget obj "host")))
-    (when (stringp (jget obj "status"))
-      (setf (host-status h) (jget obj "status")))
+    (let ((state (or (jget obj "state") (jget obj "status"))))
+      (when (stringp state) (setf (host-status h) state)))
     (when (jget obj "epoch")
       (setf (host-epoch h) (%jget-u64 obj "epoch" (host-epoch h))))
     (when (jget obj "cursor")
@@ -294,8 +301,8 @@
     (when (hash-table-p ag)
       (when (stringp (jget ag "state"))  (setf (session-state s) (jget ag "state")))
       (when (stringp (jget ag "detail")) (setf (session-detail s) (jget ag "detail"))))
-    (when (stringp (jget obj "state"))
-      (setf (session-state s) (jget obj "state")))
+    (let ((state (or (jget obj "agent_state") (jget obj "state"))))
+      (when (stringp state) (setf (session-state s) state)))
     (when (stringp (jget obj "detail"))
       (setf (session-detail s) (jget obj "detail")))
     (cond
@@ -423,7 +430,7 @@ Older revisions NEVER overwrite newer revisions of the same uid."
          (incoming-epoch (when (jget msg "epoch") (%jget-u64 msg "epoch")))
          (incoming-cursor (when (or (jget msg "change_cursor") (jget msg "cursor"))
                             (parse-u64-id (or (jget msg "change_cursor") (jget msg "cursor")))))
-         (reset-p (jtruthy (jget msg "reset")))
+         (reset-p (or (jtruthy (jget msg "reset")) (jtruthy (jget msg "resync_required"))))
          (entries (jget msg "entries")))
     ;; Epoch mismatch or explicit reset replaces the session's transcript cache cleanly
     (when (or reset-p
@@ -523,7 +530,7 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
 (defun %reduce-welcome (client msg)
   (let* ((fleet (client-fleet client))
          (proto (jget msg "protocol"))
-         (default-peer (or (jget msg "peer_id") (jget msg "host") "local"))
+         (default-peer (or (client-target-peer client) (jget msg "peer_id") (jget msg "host") "local"))
          (default-did (%jget-u64 msg "daemon_id" 0))
          (default-boot (or (jget msg "boot_id") "")))
     (cond
@@ -531,6 +538,7 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
        (setf (client-protocol client) :v2))
       ((or (eql proto 1) (and (stringp proto) (string= proto +ws-subprotocol-v1+)))
        (setf (client-protocol client) :v1)))
+    (setf (client-desktop-p client) (jtruthy (jget msg "desktop")))
     (setf (fleet-default-peer-id fleet) default-peer
           (fleet-conn-generation fleet) (client-conn-generation client)
           (client-needs-resync-p client) nil
@@ -554,9 +562,10 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
                   do (%upsert-host fleet h default-peer))
           (%upsert-host fleet msg default-peer)))
     ;; Workspace (spaces & tabs)
-    (%replace-workspace-for-peer fleet msg default-peer default-did t)
+    (unless (client-target-peer client)
+      (%replace-workspace-for-peer fleet msg default-peer default-did t))
     ;; Terminals / Sessions
-    (let ((terms (jget msg "terminals")))
+    (let ((terms (unless (client-target-peer client) (jget msg "terminals"))))
       (when (vectorp terms)
         (loop for tm across terms
               when (hash-table-p tm)
@@ -564,7 +573,8 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
                                     :default-daemon-id default-did
                                     :default-boot-id default-boot))))
     ;; Questions / Prompts
-    (let ((qs (or (jget msg "questions") (jget msg "prompts"))))
+    (let ((qs (unless (client-target-peer client)
+                (or (jget msg "questions") (jget msg "prompts")))))
       (when (vectorp qs)
         (loop for q across qs
               when (hash-table-p q)
@@ -579,6 +589,12 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
                            (jget envelope "peer_id")
                            (jget envelope "host")
                            (fleet-default-peer-id fleet))))
+    ;; A dedicated fleet connection must never project the hub's same-numbered
+    ;; session or workspace into its peer. Binary frames belong to this connection.
+    (when (and (single-peer-p client)
+               (not (equal (fleet-default-peer-id fleet) default-peer))
+               (not (equal ev-name "fleet.updated")))
+      (return-from %reduce-event-payload nil))
     (cond
       ((string= ev-name "workspace.updated")
        (%replace-workspace-for-peer fleet data default-peer)
@@ -619,6 +635,7 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
          (%emit-client-event client :terminal-frame s)))
 
       ((string= ev-name "transcript.entries")
+       (unless (jget data "host") (setf (gethash "host" data) default-peer))
        (%reduce-transcript-entries client data))
 
       ((or (string= ev-name "prompt.created") (string= ev-name "question.opened"))
@@ -641,7 +658,7 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
              (loop for h across hosts
                    when (hash-table-p h)
                      do (%upsert-host fleet h default-peer))
-             (when (or (jget data "peer_id") (jget data "host"))
+             (when (or (jget data "peer_id") (jget data "host") (jget data "id"))
                (%upsert-host fleet data default-peer))))
        (%emit-client-event client :fleet-updated fleet))
 
@@ -697,13 +714,22 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
         ((or (string= req-name "workspace.get"))
          (when (hash-table-p res)
            (%replace-workspace-for-peer fleet res resp-peer)))
-        ((or (string= req-name "terminal.list") (string= req-name "inbox.list"))
+        ((string= req-name "agent.list")
+         (when (and (hash-table-p res) (vectorp (jget res "agents")))
+           (loop for item across (jget res "agents")
+                 do (%upsert-session fleet item resp-peer))))
+        ((string= req-name "transcript.subscribe")
+         (when (and (hash-table-p res) (jget res "session_id"))
+           (unless (jget res "host") (setf (gethash "host" res) resp-peer))
+           (%reduce-transcript-entries client res)))
+        ((or (string= req-name "terminal.list") (string= req-name "inbox.list")
+             (string= req-name "prompt.list"))
          (when (hash-table-p res)
            (let ((terms (jget res "terminals"))
                  (qs (or (jget res "questions") (jget res "prompts")))
                  (prune-peer (cond
                                (explicit-peer explicit-peer)
-                               ((string= req-name "terminal.list") resp-peer)
+                               ((member req-name '("terminal.list" "prompt.list") :test #'string=) resp-peer)
                                (t nil))))
              (when (vectorp terms)
                (let ((seen (make-hash-table :test #'equal)))
@@ -776,12 +802,19 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
     (%emit-client-event client :response (list req-name raw-id res))
     res))
 
-(defun client-handle-text-message (client json-text)
-  "Deterministically reduce one UTF-8 JSON text message (supporting BOTH side2.v2 and side2.phone.v1)."
-  (let* ((msg (json-parse json-text))
-         (mtype (and (hash-table-p msg) (jget msg "type"))))
+(defun event-payload (msg)
+  "Return the fields of a decoded side2 event, including unwrapped v1 events."
+  (if (and (hash-table-p msg) (equal (jget msg "type") "event"))
+      (or (and (hash-table-p (jget msg "payload")) (jget msg "payload"))
+          (and (hash-table-p (jget msg "data")) (jget msg "data"))
+          msg)
+      msg))
+
+(defun client-handle-message (client msg)
+  "Reduce a previously decoded message without another JSON round trip."
+  (let ((mtype (and (hash-table-p msg) (jget msg "type"))))
     (unless (stringp mtype)
-      (return-from client-handle-text-message nil))
+      (return-from client-handle-message nil))
     (cond
       ((string= mtype "welcome")
        (%reduce-welcome client msg))
@@ -789,12 +822,10 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
        (%reduce-response client msg))
       ;; side2.v2 envelope: {"type": "event", "event": "...", "epoch": ..., "cursor": ..., "payload": {...}}
       ((string= mtype "event")
-       (when (%update-continuity client msg)
-         (let* ((ev-name (or (jget msg "event") ""))
-                (data (or (and (hash-table-p (jget msg "payload")) (jget msg "payload"))
-                          (and (hash-table-p (jget msg "data")) (jget msg "data"))
-                          msg)))
-           (%reduce-event-payload client ev-name data msg))))
+       ;; Transcript watermarks belong to a file, not the daemon event log.
+       (when (or (equal (jget msg "event") "transcript.entries")
+                 (%update-continuity client msg))
+         (%reduce-event-payload client (or (jget msg "event") "") (event-payload msg) msg)))
       ;; side2.v2 resume response/push
       ((string= mtype "resume")
        (%update-continuity client msg))
@@ -813,6 +844,10 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
          (%reduce-event-payload client mtype msg msg)))
       (t
        (%emit-client-event client :unknown-message msg)))))
+
+(defun client-handle-text-message (client json-text)
+  "Deterministically reduce one UTF-8 JSON text message (supporting BOTH side2.v2 and side2.phone.v1)."
+  (client-handle-message client (json-parse json-text)))
 
 (defun %find-session-any-peer (fleet sid)
   (maphash (lambda (k v)
@@ -897,8 +932,9 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
       (transport-close tr :code code :reason reason)))
   (client-handle-disconnect client :reason reason :now-ms now-ms))
 
-(defun client-poll (client &optional (now-ms (monotonic-ms)))
-  "Poll CLIENT's transport and reduce all arrived events deterministically."
+(defun client-poll (client &optional (now-ms (monotonic-ms)) binary-consumer)
+  "Poll and reduce transport events. BINARY-CONSUMER can consume a frame
+directly by returning true, avoiding a second decoded copy in the Lisp grid."
   (let ((tr (client-transport client)))
     (unless tr (return-from client-poll nil))
     (let ((events (transport-poll tr now-ms)))
@@ -919,7 +955,8 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
           (:text
            (client-handle-text-message client (second ev)))
           (:binary
-           (client-handle-binary-frame client (second ev)))
+           (unless (and binary-consumer (funcall binary-consumer (second ev)))
+             (client-handle-binary-frame client (second ev))))
           (:close
            (client-handle-disconnect client
                                      :reason (format nil "closed (~D ~A)" (second ev) (third ev))
@@ -948,7 +985,8 @@ If disconnected, fails immediately with :not-sent (never queues mutations across
                                  :method method)))
         (when on-error (funcall on-error err))
         (error err)))
-    (let* ((num-id (client-next-req-id client))
+    (let* ((peer-id (or peer-id (client-target-peer client)))
+           (num-id (client-next-req-id client))
            (wire-id (if (eq (client-protocol client) :v2)
                         (format nil "~D" num-id)
                         num-id))
@@ -1041,12 +1079,14 @@ If disconnected, fails immediately with :not-sent (never queues mutations across
                        :non-idempotent-p t
                        :peer-id peer-id :on-success on-success :on-error on-error))
 
-(defun create-tab (client space-id &key (template "shell") cwd title peer-id on-success on-error)
+(defun create-tab (client space-id &key (template "shell") cwd title nodes session-id peer-id on-success on-error)
   (client-send-request client "tab.create"
                        (list "space_id" (%encode-wire-id client space-id)
                              "template" template
                              "cwd" cwd
-                             "title" title)
+                             "nodes" nodes
+                             "title" (or title (when (eq (client-protocol client) :v2) "shell"))
+                             "session_id" (when session-id (%encode-wire-id client session-id)))
                        :non-idempotent-p t
                        :peer-id peer-id :on-success on-success :on-error on-error))
 
@@ -1061,13 +1101,14 @@ If disconnected, fails immediately with :not-sent (never queues mutations across
                        :non-idempotent-p t
                        :peer-id peer-id :on-success on-success :on-error on-error))
 
-(defun add-shell (client tab-id &key name cwd command cols rows host peer-id on-success on-error)
+(defun add-shell (client tab-id &key name cwd command argv cols rows host peer-id on-success on-error)
   "Add a new shell inside existing TAB-ID via tab.add_shell."
   (client-send-request client "tab.add_shell"
                        (list "tab_id" (%encode-wire-id client tab-id)
                              "name" name
                              "cwd" cwd
                              "command" command
+                             "argv" (when argv (coerce argv 'vector))
                              "cols" cols
                              "rows" rows)
                        :non-idempotent-p t
@@ -1206,10 +1247,10 @@ plus MODS into (VALUES ghostty-key-int utf8-string) matching side2d Ghostty VT e
                        :non-idempotent-p t
                        :peer-id peer-id :on-success on-success :on-error on-error))
 
-(defun resize-terminal (client session-id cols rows &key peer-id on-success on-error)
+(defun resize-terminal (client session-id cols rows &key cell-width cell-height peer-id on-success on-error)
   (client-send-request client "terminal.resize"
                        (list "session_id" (%encode-wire-id client session-id)
-                             "cols" cols "rows" rows)
+                             "cols" cols "rows" rows "cell_w_px" cell-width "cell_h_px" cell-height)
                        :peer-id peer-id :on-success on-success :on-error on-error))
 
 (defun rename-terminal (client session-id new-name &key peer-id on-success on-error)
@@ -1217,9 +1258,16 @@ plus MODS into (VALUES ghostty-key-int utf8-string) matching side2d Ghostty VT e
                        (list "session_id" (%encode-wire-id client session-id) "name" new-name)
                        :peer-id peer-id :on-success on-success :on-error on-error))
 
-(defun close-terminal (client session-id &key peer-id on-success on-error)
+(defun create-terminal (client &key cwd argv (cols 80) (rows 24) peer-id on-success on-error)
+  "Start a terminal with ARGV preserved as individual arguments."
+  (client-send-request client "terminal.create"
+                       (list "cwd" cwd "argv" (when argv (coerce argv 'vector))
+                             "cols" cols "rows" rows)
+                       :non-idempotent-p t :peer-id peer-id :on-success on-success :on-error on-error))
+
+(defun close-terminal (client session-id &key signal peer-id on-success on-error)
   (client-send-request client "terminal.close"
-                       (list "session_id" (%encode-wire-id client session-id))
+                       (list "session_id" (%encode-wire-id client session-id) "signal" signal)
                        :non-idempotent-p t
                        :peer-id peer-id :on-success on-success :on-error on-error))
 
@@ -1252,16 +1300,28 @@ plus MODS into (VALUES ghostty-key-int utf8-string) matching side2d Ghostty VT e
                        (list "session_id" (%encode-wire-id client session-id))
                        :peer-id peer-id :on-success on-success :on-error on-error))
 
+(defun list-prompts (client &key peer-id on-success on-error)
+  "Refresh outstanding questions for one daemon, including preexisting prompts."
+  (client-send-request client (if (eq (client-protocol client) :v2) "prompt.list" "inbox.list")
+                       nil :peer-id peer-id :on-success on-success :on-error on-error))
+
 (defun answer-question (client prompt-id prompt-epoch &key option-index text cancel request-id peer-id on-success on-error)
-  (let ((fields (list "prompt_id" (%encode-wire-id client prompt-id)
-                      "prompt_epoch" (%encode-wire-id client prompt-epoch))))
-    (when option-index (setf fields (append fields (list "option_index" option-index))))
-    (when text         (setf fields (append fields (list "text" text))))
-    (when cancel       (setf fields (append fields (list "cancel" :true))))
-    (when request-id   (setf fields (append fields (list "request_id" request-id))))
-    (client-send-request client "question.answer" fields
-                         :non-idempotent-p t
-                         :peer-id peer-id :on-success on-success :on-error on-error)))
+  "Submit an option or cancellation. Reuse REQUEST-ID when retrying the same answer."
+  (let ((v2 (eq (client-protocol client) :v2)))
+    (when v2
+      (unless (or cancel (typep option-index '(integer 0 *)))
+        (error "A v2 prompt requires an option index or cancellation."))
+      (unless (%non-empty-string request-id)
+        (setf request-id (format nil "cl-~36R-~36R-~36R" (get-universal-time)
+                                 (client-next-req-id client) (random (ash 1 64))))))
+    (client-send-request client (if v2 "prompt.answer" "question.answer")
+                         (list "prompt_id" (%encode-wire-id client prompt-id)
+                               "prompt_epoch" (%encode-wire-id client prompt-epoch)
+                               "option_index" (if (and cancel v2) -1 option-index)
+                               "text" (unless v2 text)
+                               "cancel" (and (not v2) cancel :true)
+                               "request_id" request-id)
+                         :non-idempotent-p t :peer-id peer-id :on-success on-success :on-error on-error)))
 
 (defun send-resume (client &key epoch cursor peer-id on-success on-error)
   (let* ((fleet (client-fleet client))
@@ -1271,3 +1331,36 @@ plus MODS into (VALUES ghostty-key-int utf8-string) matching side2d Ghostty VT e
                          (list "epoch" (%encode-wire-id client ep)
                                "cursor" (%encode-wire-id client cur))
                          :peer-id peer-id :on-success on-success :on-error on-error)))
+
+(defun find-transcript (client session-id &key peer-id on-success on-error)
+  "Find a transcript file on a phone.v1 bridge."
+  (client-send-request client "transcript.find" (list "session_id" (%encode-wire-id client session-id))
+                       :peer-id peer-id :on-success on-success :on-error on-error))
+
+(defun tail-transcript (client path offset &key (max-bytes 131072) peer-id on-success on-error)
+  "Read a bounded transcript chunk on a phone.v1 bridge."
+  (client-send-request client "transcript.tail"
+                       (list "path" path "offset" offset "max_bytes" max-bytes)
+                       :peer-id peer-id :on-success on-success :on-error on-error))
+
+(defun create-shell-tab (client space-id &key (template "shell") cwd title argv peer-id
+                                            on-success on-error)
+  "Create a populated tab. The v1 bridge starts the shell itself. In v2
+create the terminal first and close it only on a definite tab failure."
+  (if (eq :v1 (client-protocol client))
+      (create-tab client space-id :template template :cwd cwd :title title :peer-id peer-id
+                  :on-success on-success :on-error on-error)
+      (create-terminal
+       client :cwd cwd :argv (or argv (unless (equal template "shell") (list template)))
+       :peer-id peer-id :on-error on-error
+       :on-success
+       (lambda (result)
+         (let ((sid (%jget-u64 result "session_id")))
+           (create-tab
+            client space-id :session-id sid :cwd cwd :title title :template template
+            :peer-id peer-id :on-success on-success
+            :on-error (lambda (err)
+                        (when (and (typep err 'side2-rpc-error)
+                                   (eq :failed (side2-rpc-error-outcome err)))
+                          (close-terminal client sid :peer-id peer-id))
+                        (when on-error (funcall on-error err)))))))))
