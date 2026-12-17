@@ -32,6 +32,11 @@ to a native grid to avoid decoding the same frame into the Lisp grid.
 `client-handle-message` accepts decoded JSON objects and `event-payload`
 returns the fields of direct or enveloped events.
 
+A unified v2 client negotiates a unique stream ID per binary attachment when
+the welcome advertises `stream_id`. On an older daemon use one connection
+per peer or host-qualified JSON for overlapping session IDs. A single-peer
+client keeps the original binary shape for native grid consumers.
+
 ## Driving the transport
 
 Wait for reads on `transport-fd` and include write readiness while
@@ -60,6 +65,14 @@ The four repositories use the shared GitHub Actions workflow in
 `.github/workflows/side2-integration.yml`. Pull requests and pushes to
 `main` run the changed repository alongside the other repositories' main
 branches. The workflow also fetches Glish for the Cadrlet shell tests.
+
+For coordinated revisions, dispatch the cl-side2 workflow on the branch to
+test and set the `companions` input to a JSON object. For example,
+`{"side2d":"feat/side2-hardening","generix":"main","cadrlet":"main"}`.
+Each value can be a branch, tag or full commit SHA accessible in the named
+repository. Omitted companions default to main. Check the resolved commits
+in the run log. The workflow runs both decoders against a freshly captured
+daemon frame when the selected side2d checkout includes the capture helper.
 
 To run the same checks with local revisions, place `side2d`, `cl-side2`,
 `generix`, `cadrlet` and `glish` in one directory. From that directory run

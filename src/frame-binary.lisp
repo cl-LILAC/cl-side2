@@ -3,7 +3,7 @@
 ;;;; Wire layout ("S2F2", little-endian):
 ;;;;   Header (32 bytes):
 ;;;;     [0..3]   magic[4]        = "S2F2" (#x53 #x32 #x46 #x32)
-;;;;     [4]      u8 flags        (bit0=snapshot, bit1=alt_screen, bit2=cursor_visible)
+;;;;     [4]      u8 flags        (bit0=snapshot, bit1=alt_screen, bit2=cursor_visible, bit3=trailing u64 stream ID)
 ;;;;     [5]      u8 cursor_style
 ;;;;     [6..7]   u16 cols
 ;;;;     [8..9]   u16 rows
@@ -318,6 +318,10 @@ Returns (values grid snapshot-p session-id generation)."
            (dirty-row-count (%le-u16 octets 14))
            (session-id (%le-u64 octets 16))
            (generation (%le-u64 octets 24)))
+      (when (logbitp 3 flags)
+        (when (< len 40)
+          (error 'side2-protocol-error :reason "S2F2 stream ID missing"))
+        (decf len 8))
       ;; Validate header bounds BEFORE allocating anything!
       (when (or (< cols 1) (> cols *max-grid-cols*)
                 (< rows 1) (> rows *max-grid-rows*)
@@ -380,7 +384,7 @@ Returns (values grid snapshot-p session-id generation)."
                       (dotimes (n repeat-or-len)
                         (when (< col cols)
                           (let ((idx (+ row-base col)))
-                            (setf (aref cps idx) 32
+                            (setf (aref cps idx) (if (= wide 2) 0 32)
                                   (aref fg-arr idx) fg-packed
                                   (aref bg-arr idx) bg-packed
                                   (aref st-arr idx) st-packed)
@@ -392,20 +396,28 @@ Returns (values grid snapshot-p session-id generation)."
                           (multiple-value-bind (cp next-pos)
                               (%decode-utf8-codepoint octets tpos text-end)
                             (setf tpos next-pos)
-                            (when (< col cols)
+                            ;; A scalar-only grid cannot draw combining marks,
+                            ;; but they must not displace subsequent cells.
+                            (when (and (< col cols)
+                                       (not (or (<= #x300 cp #x36f) (<= #x1ab0 cp #x1aff)
+                                                (<= #x1dc0 cp #x1dff) (<= #x20d0 cp #x20ff)
+                                                (<= #xfe00 cp #xfe0f) (<= #xfe20 cp #xfe2f)
+                                                (<= #xe0100 cp #xe01ef))))
                               (let ((idx (+ row-base col)))
                                 (setf (aref cps idx) cp
                                       (aref fg-arr idx) fg-packed
                                       (aref bg-arr idx) bg-packed
                                       (aref st-arr idx) st-packed)
                                 (incf col)
-                                ;; Wide character occupies a continuation spacer cell (cp=0)
-                                (when (and (/= wide 0) (< col cols))
+                                ;; Only older senders omit the explicit wide=2 run.
+                                (when (and (= wide 1) (< col cols)
+                                           (not (and (< (1+ k) run-count)
+                                                     (= 2 (aref octets (+ text-end 10))))))
                                   (let ((idx2 (+ row-base col)))
                                     (setf (aref cps idx2) 0
                                           (aref fg-arr idx2) fg-packed
                                           (aref bg-arr idx2) bg-packed
-                                          (aref st-arr idx2) st-packed)
+                                          (aref st-arr idx2) (logior (logand st-packed #xff00ffff) #x20000))
                                     (incf col)))))))
                         (setf pos text-end))))))))
         (values g snapshot-p session-id generation)))))

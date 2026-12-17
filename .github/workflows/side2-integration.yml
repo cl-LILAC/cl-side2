@@ -5,7 +5,16 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      companions:
+        description: 'JSON map of companion repositories to branch, tag or full commit SHA'
+        type: string
+        default: '{}'
   workflow_call:
+    inputs:
+      companions:
+        type: string
+        default: '{}'
 
 permissions:
   contents: read
@@ -27,13 +36,27 @@ jobs:
         shell: bash
         env:
           SUBJECT: ${{ github.event.repository.name }}
+          COMPANIONS: ${{ inputs.companions }}
         run: |
-          for repo in side2d cl-side2 generix cadrlet glish; do
-            if [[ "$repo" != "$SUBJECT" ]]; then
-              git clone --depth 1 --branch main "https://github.com/cl-LILAC/$repo.git" "$repo"
-            fi
-            git -C "$repo" log -1 --format="$repo %H"
-          done
+          python3 - <<'PYTHON'
+          import json, os, re, subprocess
+          repos = ("side2d", "cl-side2", "generix", "cadrlet", "glish")
+          subject = os.environ["SUBJECT"]
+          refs = json.loads(os.environ["COMPANIONS"] or "{}")
+          if not isinstance(refs, dict) or set(refs) - (set(repos) - {subject}):
+              raise ValueError("Only companion checkouts can be overridden")
+          for repo in repos:
+              def git(*args):
+                  subprocess.run(["git", "-C", repo, *args], check=True)
+              if repo != subject:
+                  ref = refs.get(repo, "main")
+                  if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_./-]*", ref):
+                      raise ValueError(f"Invalid git ref for {repo}")
+                  subprocess.run(["git", "init", "-q", repo], check=True)
+                  git("fetch", "--depth=1", f"https://github.com/cl-LILAC/{repo}.git", ref)
+                  git("checkout", "--detach", "FETCH_HEAD")
+              git("log", "-1", f"--format={repo} %H")
+          PYTHON
       - name: Build side2d
         run: make -C side2d daemon JOBS=2
       - name: Test the shared client and both UIs against side2d

@@ -13,6 +13,14 @@ export HOME="$scratch" XDG_RUNTIME_DIR="$scratch/run" XDG_CONFIG_HOME="$scratch/
 export XDG_CACHE_HOME="$scratch/cache" PYTHONDONTWRITEBYTECODE=1
 mkdir -m 700 "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
 
+export XDG_STATE_HOME="$scratch/state" XDG_DATA_HOME="$scratch/data"
+# Older main branches lack the capture helper during a rolling upgrade.
+if [[ -f side2d/tests/capture_v2_fixture.py ]]; then
+  export SIDE2_FIXTURES="$scratch"
+  python3 side2d/tests/capture_v2_fixture.py "$SIDE2D" --out "$scratch/wide-glyph.s2f2"
+else
+  unset SIDE2_FIXTURES
+fi
 python3 side2d/tests/ws_v2_test.py "$SIDE2D"
 make -C cl-side2 test
 make -C glish build-shim

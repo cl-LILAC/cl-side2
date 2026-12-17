@@ -40,6 +40,9 @@
    (next-req-id      :initarg :next-req-id      :initform 1    :accessor client-next-req-id)
    (pending-reqs     :initarg :pending-reqs     :initform (make-hash-table :test #'equal) :accessor client-pending-reqs)
    (drafts           :initarg :drafts           :initform (make-hash-table :test #'equal) :accessor client-drafts)
+   (managed-streams-p :initform nil :accessor managed-streams-p)
+   (stream-ids-p :initform nil :accessor client-stream-ids-p)
+   (streams :initform (make-hash-table) :reader client-streams)
    (attached-session :initarg :attached-session :initform nil  :accessor client-attached-session)
    (needs-resync-p   :initarg :needs-resync-p   :initform nil  :accessor client-needs-resync-p)
    (resync-reason    :initarg :resync-reason    :initform nil  :accessor client-resync-reason)
@@ -168,6 +171,14 @@
     (setf (gethash pid (fleet-hosts fleet)) h)
     h))
 
+(defun %label-pairs (labels)
+  (if (hash-table-p labels)
+      (%ht-to-alist labels)
+      (loop for pair across labels
+            when (and (hash-table-p pair) (stringp (jget pair "key"))
+                      (stringp (jget pair "value")))
+              collect (cons (jget pair "key") (jget pair "value")))))
+
 (defun %upsert-space (fleet obj default-peer &optional default-daemon-id)
   (let* ((pid (or (%non-empty-string (jget obj "peer_id"))
                   (%non-empty-string (jget obj "host"))
@@ -187,8 +198,8 @@
     (when (vectorp torder)
       (setf (space-tab-order sp)
             (loop for tid across torder collect (parse-u64-id tid))))
-    (when (hash-table-p (jget obj "labels"))
-      (setf (space-labels sp) (%ht-to-alist (jget obj "labels"))))
+    (when (or (hash-table-p (jget obj "labels")) (vectorp (jget obj "labels")))
+      (setf (space-labels sp) (%label-pairs (jget obj "labels"))))
     (setf (gethash k (fleet-spaces fleet)) sp)
     sp))
 
@@ -215,8 +226,8 @@
       (setf (tab-title tb) (jget obj "title")))
     (multiple-value-bind (p found) (gethash "pinned" obj)
       (when found (setf (tab-pinned tb) (jtruthy p))))
-    (when (hash-table-p (jget obj "labels"))
-      (setf (tab-labels tb) (%ht-to-alist (jget obj "labels"))))
+    (when (or (hash-table-p (jget obj "labels")) (vectorp (jget obj "labels")))
+      (setf (tab-labels tb) (%label-pairs (jget obj "labels"))))
     (when (vectorp shells-vec)
       (setf (tab-shells tb)
             (loop for p across shells-vec
@@ -254,9 +265,8 @@
                   default-peer))
          (sid (%jget-u64 obj "session_id" 0))
          (k (%entity-key pid sid))
-         (existing (or (gethash k (fleet-sessions fleet))
-                       (and (not (eq lifecycle :removed))
-                            (gethash k (fleet-tombstones fleet)))))
+         (existing (gethash k (fleet-sessions fleet)))
+         (tombstone (gethash k (fleet-tombstones fleet)))
          (s (or existing
                 (make-instance 'side2-session
                                :peer-id pid
@@ -264,6 +274,8 @@
                                :boot-id (or (jget obj "boot_id") default-boot-id "")
                                :session-id sid)))
          (ag (jget obj "agent")))
+    (when (and tombstone (not (member lifecycle '(:active :removed))))
+      (return-from %upsert-session nil))
     (when (jget obj "daemon_id")
       (setf (session-daemon-id s) (%jget-u64 obj "daemon_id" (session-daemon-id s))))
     (when (stringp (jget obj "boot_id"))
@@ -432,6 +444,7 @@ Older revisions NEVER overwrite newer revisions of the same uid."
                             (parse-u64-id (or (jget msg "change_cursor") (jget msg "cursor")))))
          (reset-p (or (jtruthy (jget msg "reset")) (jtruthy (jget msg "resync_required"))))
          (entries (jget msg "entries")))
+    (unless s (return-from %reduce-transcript-entries nil))
     ;; Epoch mismatch or explicit reset replaces the session's transcript cache cleanly
     (when (or reset-p
               (and incoming-epoch
@@ -538,7 +551,14 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
        (setf (client-protocol client) :v2))
       ((or (eql proto 1) (and (stringp proto) (string= proto +ws-subprotocol-v1+)))
        (setf (client-protocol client) :v1)))
-    (setf (client-desktop-p client) (jtruthy (jget msg "desktop")))
+    (clrhash (client-streams client))
+    (setf (client-attached-session client) nil
+          (managed-streams-p client) nil
+          (client-stream-ids-p client)
+          (and (not (single-peer-p client))
+               (vectorp (jget msg "capabilities"))
+               (find "stream_id" (jget msg "capabilities") :test #'equal))
+          (client-desktop-p client) (jtruthy (jget msg "desktop")))
     (setf (fleet-default-peer-id fleet) default-peer
           (fleet-conn-generation fleet) (client-conn-generation client)
           (client-needs-resync-p client) nil
@@ -582,6 +602,13 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
     (%emit-client-event client :welcome fleet)
     fleet))
 
+(defun %forget-attachment (client route)
+  (let ((streams (client-streams client)))
+    (maphash (lambda (tag old)
+               (when (equal route old) (remhash tag streams))) streams))
+  (when (equal route (client-attached-session client))
+    (setf (client-attached-session client) nil)))
+
 (defun %reduce-event-payload (client ev-name data envelope)
   (let* ((fleet (client-fleet client))
          (default-peer (or (jget data "peer_id")
@@ -606,18 +633,19 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
 
       ((or (string= ev-name "terminal.status") (string= ev-name "terminal.summary"))
        (let ((s (%upsert-session fleet data default-peer)))
-         (%emit-client-event client :terminal-status s)))
+         (when s (%emit-client-event client :terminal-status s))))
 
       ((string= ev-name "terminal.exited")
        (let ((s (%upsert-session fleet data default-peer :lifecycle :exited)))
-         (%emit-client-event client :terminal-exited s)))
+         (when s (%emit-client-event client :terminal-exited s))))
 
       ((string= ev-name "terminal.detached")
        (let ((s (%upsert-session fleet data default-peer :lifecycle :detached)))
-         (%emit-client-event client :terminal-detached s)))
+         (when s (%emit-client-event client :terminal-detached s))))
 
       ((string= ev-name "terminal.removed")
        (let ((s (%upsert-session fleet data default-peer :lifecycle :removed)))
+         (%forget-attachment client (%entity-key (session-peer-id s) (session-id s)))
          (%emit-client-event client :terminal-removed s)))
 
       ((or (string= ev-name "terminal.frame")
@@ -628,6 +656,7 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
                      (%upsert-session fleet (jhash "peer_id" default-peer "session_id" sid) default-peer)))
               (snap (or (string= ev-name "terminal.snapshot")
                         (jtruthy (jget data "snapshot")))))
+         (unless s (return-from %reduce-event-payload nil))
          (apply-json-terminal-frame (session-grid s) data :is-snapshot snap)
          (setf (session-cols s) (grid-cols (session-grid s))
                (session-rows s) (grid-rows (session-grid s))
@@ -687,11 +716,12 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
         (return-from %reduce-response nil))
       (remhash key (client-pending-reqs client)))
     (unless ok
-      (when (and (string= req-name "terminal.attach")
-                 pending
-                 (consp (pending-request-context pending))
-                 (equal (client-attached-session client) (pending-request-context pending)))
-        (setf (client-attached-session client) nil))
+      (when (and pending (string= req-name "terminal.attach"))
+        ;; An older reply must not retire a replacement stream on the same route.
+        (let ((route (if (client-stream-ids-p client)
+                         (gethash (parse-u64-id raw-id) (client-streams client))
+                         (pending-request-context pending))))
+          (when route (%forget-attachment client route))))
       (let ((cond-err (make-condition 'side2-rpc-error
                                       :code (if (hash-table-p err) (or (jget err "code") "error") "error")
                                       :message (if (hash-table-p err) (or (jget err "message") "request failed") "request failed")
@@ -735,7 +765,7 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
                (let ((seen (make-hash-table :test #'equal)))
                  (loop for tm across terms
                        when (hash-table-p tm) do
-                         (let ((s (%upsert-session fleet tm resp-peer)))
+                         (let ((s (%upsert-session fleet tm resp-peer :lifecycle :active)))
                            (setf (gethash (%entity-key (session-peer-id s) (session-id s)) seen) t)))
                  (let ((drop nil))
                    (maphash (lambda (k v)
@@ -745,7 +775,13 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
                                              (string= (session-peer-id v) prune-peer)))
                                 (push k drop)))
                             (fleet-sessions fleet))
-                   (dolist (k drop) (remhash k (fleet-sessions fleet))))))
+                   (dolist (k drop)
+                     (%forget-attachment client k)
+                     (let ((s (gethash k (fleet-sessions fleet))))
+                       (setf (session-lifecycle s) :removed
+                             (session-alive s) nil
+                             (gethash k (fleet-tombstones fleet)) s))
+                     (remhash k (fleet-sessions fleet))))))
              (when (vectorp qs)
                (let ((drop-q nil))
                  (maphash (lambda (k v)
@@ -849,30 +885,27 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
   "Deterministically reduce one UTF-8 JSON text message (supporting BOTH side2.v2 and side2.phone.v1)."
   (client-handle-message client (json-parse json-text)))
 
-(defun %find-session-any-peer (fleet sid)
-  (maphash (lambda (k v)
-             (declare (ignore k))
-             (when (= (session-id v) sid)
-               (return-from %find-session-any-peer v)))
-           (fleet-sessions fleet))
-  nil)
-
 (defun client-handle-binary-frame (client octets)
-  "Decode an S2F2 binary WebSocket frame and apply it to the matching session's preallocated grid."
+  "Apply a binary frame only to the attachment that requested it."
   (when (< (length octets) 32)
-    (error 'side2-protocol-error :reason "binary frame shorter than 32-byte S2F2 header"))
+    (error 'side2-protocol-error :reason "binary frame shorter than header"))
   (let* ((sid (%le-u64 octets 16))
          (fleet (client-fleet client))
-         (attached (client-attached-session client))
-         (attached-peer (when (and attached (= (cdr attached) sid))
-                          (car attached)))
-         (peer (or attached-peer (fleet-default-peer-id fleet)))
-         (s (or (and attached-peer
-                     (or (fleet-find-session fleet sid :peer-id attached-peer)
-                         (%upsert-session fleet (jhash "peer_id" attached-peer "session_id" sid) attached-peer)))
-                (fleet-find-session fleet sid :peer-id peer)
-                (%find-session-any-peer fleet sid)
-                (%upsert-session fleet (jhash "peer_id" peer "session_id" sid) peer))))
+         (tagged (logbitp 3 (aref octets 4)))
+         (route (if tagged
+                    (and (>= (length octets) 40)
+                         (gethash (%le-u64 octets (- (length octets) 8))
+                                  (client-streams client)))
+                    (unless (client-stream-ids-p client)
+                      (client-attached-session client))))
+         (peer (cond ((and route (= sid (cdr route))) (car route))
+                     ;; Legacy servers can send local frames before the first attach.
+                     ((and (not tagged) (not (client-stream-ids-p client))
+                           (not (managed-streams-p client)))
+                      (fleet-default-peer-id fleet))))
+         (s (and peer (or (fleet-find-session fleet sid :peer-id peer)
+                          (%upsert-session fleet (jhash "session_id" sid) peer)))))
+    (unless s (return-from client-handle-binary-frame nil))
     (multiple-value-bind (grid snap-p frame-sid gen)
         (decode-s2f2-frame octets (session-grid s))
       (declare (ignore frame-sid))
@@ -888,6 +921,7 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
 2. Fail ALL in-flight requests cleanly (non-idempotent writes get :outcome-unknown, reads get :disconnected).
 3. NEVER silently replay any request!
 4. Retain drafts and fleet continuity metadata for explicit resume on next connect."
+  (clrhash (client-streams client))
   (setf (client-connected-p client) nil
         (client-attached-session client) nil)
   (when now-ms
@@ -1005,6 +1039,9 @@ If disconnected, fails immediately with :not-sent (never queues mutations across
       (loop for (k v) on fields by #'cddr
             when (not (null v))
               do (setf (gethash k ht) v))
+      (when (and (string= method "terminal.attach") (client-stream-ids-p client)
+                 (jtruthy (jget ht "binary_frames")))
+        (setf (gethash "stream_id" ht) wire-id))
       (when (and (string= method "terminal.attach") (null req-context))
         (let ((raw-sid (jget ht "session_id")))
           (when raw-sid
@@ -1026,22 +1063,16 @@ If disconnected, fails immediately with :not-sent (never queues mutations across
           (remhash key (client-pending-reqs client))
           (when on-error (funcall on-error e))
           (error e)))
-      (cond
-        ((string= method "terminal.attach")
-         (let ((raw-sid (jget ht "session_id")))
-           (when raw-sid
-             (setf (client-attached-session client)
-                   (cons (or req-peer (fleet-default-peer-id (client-fleet client)))
-                         (parse-u64-id raw-sid))))))
-        ((string= method "terminal.detach")
-         (let* ((raw-sid (jget ht "session_id"))
-                (sid (when raw-sid (parse-u64-id raw-sid)))
-                (attached (client-attached-session client))
-                (resolved-peer (or req-peer (fleet-default-peer-id (client-fleet client)))))
-           (when (and attached
-                      (or (null sid) (= (cdr attached) sid))
-                      (or (null req-peer) (string= (car attached) resolved-peer)))
-             (setf (client-attached-session client) nil)))))
+      (when (and (jget ht "session_id")
+                 (member method '("terminal.attach" "terminal.detach") :test #'equal))
+        (let ((route (%entity-key (or req-peer (fleet-default-peer-id (client-fleet client)))
+                                  (jget ht "session_id"))))
+          (%forget-attachment client route)
+          (setf (managed-streams-p client) t)
+          (when (string= method "terminal.attach")
+            (setf (client-attached-session client) route)
+            (when (jget ht "stream_id")
+              (setf (gethash num-id (client-streams client)) route)))))
       wire-id)))
 
 (defun client-clear-local-flags (client session-id &key peer-id)
