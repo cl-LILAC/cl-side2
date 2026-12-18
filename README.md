@@ -16,6 +16,28 @@ Pure Common Lisp client library for SIDE2 (`side2.v2` and `side2.phone.v1`).
 - `cl-side2/transport` — `ws-socket-transport`, `ws-unix-transport` (`AF_UNIX`), and `ws-tcp-transport` (`AF_INET` + Happy-Eyeballs).
 - `cl-side2` — Umbrella system loading both core and transport.
 
+## Verified WSS
+
+For network credentials use `wss://`. The optional transport loads
+OpenSSL 4 or 3 only for a TLS connection. Supply a private service's public
+trust anchor with `:tls-ca-file` or omit it to use system roots. TLS 1.3,
+certificate verification and a matching DNS or IP subject alternative name
+are required before the HTTP upgrade. The TCP race selects a single socket
+before sending credentials. Mixed cleartext and TLS URLs are refused.
+Authenticated cleartext is limited to a loopback tunnel.
+
+```lisp
+(cl-side2:make-ws-tcp-transport
+ :urls '("wss://workstation.example:8786/v2" "wss://192.0.2.12:8786/v2")
+ :tls-ca-file #P"/path/to/public-ca.pem"
+ :token token)
+```
+
+A custom `:tls-wrapper` must verify the server. Passing `nil` explicitly
+disables WSS. External nonblocking dialers can load `src/tls.lisp` after
+the core and call `open-verified-tls-io` without loading SB-BSD-SOCKETS.
+The test target uses Python 3 and the OpenSSL CLI for ephemeral certificates.
+
 ## Desktop clients
 
 Workbench uses the local v2 socket. With a daemon advertising `desktop`,

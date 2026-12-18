@@ -1,0 +1,171 @@
+;;;; Optional Linux/SBCL OpenSSL adapter. The protocol core has no FFI
+;;;; dependency. No TLS state is allocated before a WSS connection is made.
+(in-package #:cl-side2)
+
+;; The Linux ABIs supported here use unsigned long for uintptr_t, including
+;; 32-bit x86. Pin each Lisp buffer only for the duration of the C call.
+(sb-alien:define-alien-type %ssl-pointer sb-alien:unsigned-long)
+(sb-alien:define-alien-routine ("TLS_client_method" %tls-method) %ssl-pointer)
+(sb-alien:define-alien-routine ("SSL_CTX_new" %tls-new-context) %ssl-pointer
+  (method %ssl-pointer))
+(sb-alien:define-alien-routine ("SSL_CTX_free" %tls-free-context) sb-alien:void
+  (ctx %ssl-pointer))
+(sb-alien:define-alien-routine ("SSL_CTX_set_verify" %tls-set-verify) sb-alien:void
+  (ctx %ssl-pointer) (flags sb-alien:int) (callback %ssl-pointer))
+(sb-alien:define-alien-routine ("SSL_CTX_load_verify_locations" %tls-set-roots) sb-alien:int
+  (ctx %ssl-pointer) (file sb-alien:c-string) (dir %ssl-pointer))
+(sb-alien:define-alien-routine ("SSL_CTX_set_default_verify_paths" %tls-default-roots) sb-alien:int
+  (ctx %ssl-pointer))
+(sb-alien:define-alien-routine ("SSL_CTX_ctrl" %tls-context-control) sb-alien:long
+  (ctx %ssl-pointer) (cmd sb-alien:int) (value sb-alien:long) (data %ssl-pointer))
+(sb-alien:define-alien-routine ("SSL_new" %tls-new) %ssl-pointer
+  (ctx %ssl-pointer))
+(sb-alien:define-alien-routine ("SSL_free" %tls-free) sb-alien:void
+  (ssl %ssl-pointer))
+(sb-alien:define-alien-routine ("SSL_set_fd" %tls-bind-fd) sb-alien:int
+  (ssl %ssl-pointer) (fd sb-alien:int))
+(sb-alien:define-alien-routine ("SSL_ctrl" %tls-sni) sb-alien:long
+  (ssl %ssl-pointer) (cmd sb-alien:int) (kind sb-alien:long) (name sb-alien:c-string))
+(sb-alien:define-alien-routine ("SSL_set_hostflags" %tls-host-flags) sb-alien:void
+  (ssl %ssl-pointer) (flags sb-alien:unsigned-int))
+(sb-alien:define-alien-routine ("SSL_set1_host" %tls-set-dns) sb-alien:int
+  (ssl %ssl-pointer) (name sb-alien:c-string))
+(sb-alien:define-alien-routine ("SSL_get0_param" %tls-parameters) %ssl-pointer
+  (ssl %ssl-pointer))
+(sb-alien:define-alien-routine ("X509_VERIFY_PARAM_set1_ip_asc" %tls-set-ip) sb-alien:int
+  (param %ssl-pointer) (name sb-alien:c-string))
+(sb-alien:define-alien-routine ("SSL_connect" %tls-connect) sb-alien:int
+  (ssl %ssl-pointer))
+(sb-alien:define-alien-routine ("SSL_get_verify_result" %tls-verify-result) sb-alien:long
+  (ssl %ssl-pointer))
+(sb-alien:define-alien-routine ("SSL_get0_peer_certificate" %tls-peer-certificate) %ssl-pointer
+  (ssl %ssl-pointer))
+(sb-alien:define-alien-routine ("SSL_get_error" %tls-status) sb-alien:int
+  (ssl %ssl-pointer) (result sb-alien:int))
+(sb-alien:define-alien-routine ("ERR_clear_error" %tls-reset-errors) sb-alien:void)
+(sb-alien:define-alien-routine ("SSL_read" %tls-read) sb-alien:int
+  (ssl %ssl-pointer) (data %ssl-pointer) (size sb-alien:int))
+(sb-alien:define-alien-routine ("SSL_write" %tls-write) sb-alien:int
+  (ssl %ssl-pointer) (data %ssl-pointer) (size sb-alien:int))
+(sb-alien:define-alien-routine ("SSL_shutdown" %tls-shutdown) sb-alien:int
+  (ssl %ssl-pointer))
+
+(defvar *openssl-loaded* nil)
+(defvar *openssl-load-lock* (sb-thread:make-mutex :name "cl-side2 TLS initialization"))
+
+(defun %load-openssl ()
+  (sb-thread:with-mutex (*openssl-load-lock*)
+    (unless *openssl-loaded*
+      (setf *openssl-loaded*
+            (loop for name in '("libssl.so.4" "libssl.so.3")
+                  when (ignore-errors (sb-alien:load-shared-object name) t)
+                    return name))))
+  (unless *openssl-loaded*
+    (error 'side2-transport-error :kind :tls-unavailable
+           :reason "WSS requires an OpenSSL 3 or 4 runtime")))
+
+(defun %tls-error (reason)
+  ;; No raw headers, certificate data, private file contents or request bytes.
+  (error 'side2-transport-error :kind :tls :reason reason))
+
+(defun %tls-identity (ssl host)
+  (unless (and (plusp (length host)) (< (length host) 254)
+               (not (char= #\. (char host 0)))
+               (every (lambda (c) (and (< (char-code c) 128)
+                                       (or (alphanumericp c) (find c ".-:")))) host))
+    (%tls-error "invalid TLS server name"))
+  ;; X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | NO_PARTIAL_WILDCARDS.
+  (%tls-host-flags ssl #x24)
+  (unless (if (or (find #\: host) (every (lambda (c) (or (digit-char-p c) (char= c #\.))) host))
+              (= 1 (%tls-set-ip (%tls-parameters ssl) host))
+              ;; SSL_CTRL_SET_TLSEXT_HOSTNAME / TLSEXT_NAMETYPE_host_name.
+              (and (= 1 (%tls-sni ssl 55 0 host)) (= 1 (%tls-set-dns ssl host))))
+    (%tls-error "failed to configure server identity verification")))
+
+(defun open-verified-tls-io (fd host &key ca-file)
+  "Wrap nonblocking FD with verified TLS 1.3 for HOST. CA-FILE, if provided,
+replaces the system trust roots. Return read, write, release and readiness
+functions suitable for OPEN-WS-STREAM. RELEASE frees TLS but never closes FD.
+All operations are nonblocking. Only the first write drives the handshake."
+  (%load-openssl)
+  (let ((ctx 0) (ssl 0) (verified nil) (interest nil) (writing nil) (ready nil))
+    (labels ((release ()
+               (when (plusp ssl)
+                 (when (and verified (not writing))
+                   (%tls-reset-errors)
+                   (%tls-shutdown ssl))
+                 (%tls-free ssl)
+                 (setf ssl 0))
+               (when (plusp ctx)
+                 (%tls-free-context ctx)
+                 (setf ctx 0)))
+             (would-block (rc)
+               ;; SSL_get_error must run on the same thread as its operation,
+               ;; with no intervening calls to OpenSSL.
+               (case (%tls-status ssl rc)
+                 (2 :read)
+                 (3 :write)
+                 (6 :eof)
+                 (otherwise (%tls-error (if verified "TLS connection lost"
+                                           "TLS handshake or server identity verification failed")))))
+             (authenticate ()
+               (when verified (return-from authenticate t))
+               (%tls-reset-errors)
+               (let ((rc (%tls-connect ssl)))
+                 (cond
+                   ((= rc 1)
+                    (unless (and (zerop (%tls-verify-result ssl))
+                                 (plusp (%tls-peer-certificate ssl)))
+                      (%tls-error "server certificate verification failed"))
+                    (setf interest nil verified t))
+                   (t (setf interest (would-block rc))
+                      (when (eq interest :eof)
+                        (%tls-error "connection closed during TLS handshake"))
+                      nil))))
+             (read-input (buf)
+               (when (or (not verified) writing)
+                 (return-from read-input (values 0 :again)))
+               (%tls-reset-errors)
+               (let ((n (sb-sys:with-pinned-objects (buf)
+                          (%tls-read ssl (sb-sys:sap-int (sb-sys:vector-sap buf)) (length buf)))))
+                 (setf interest nil)
+                 (cond ((plusp n) (values n :ok))
+                       (t (case (would-block n)
+                            (:eof (values 0 :eof))
+                            (:write (setf interest :write) (values 0 :again))
+                            (otherwise (values 0 :again)))))))
+             (write-output (buf start end)
+               ;; Nothing in BUF (including an HTTP Authorization header)
+               ;; may reach the network until verification succeeds.
+               (unless (authenticate) (return-from write-output :again))
+               (%tls-reset-errors)
+               (let ((n (sb-sys:with-pinned-objects (buf)
+                          (%tls-write ssl (+ (sb-sys:sap-int (sb-sys:vector-sap buf)) start)
+                                      (min 16384 (- end start))))))
+                 (cond ((plusp n) (setf interest nil writing nil) n)
+                       (t (setf interest (would-block n) writing t)
+                          (when (eq interest :eof)
+                            (%tls-error "connection closed during TLS write"))
+                          :again)))))
+      (unwind-protect
+           (progn
+             (%tls-reset-errors)
+             (setf ctx (%tls-new-context (%tls-method)))
+             (unless (plusp ctx) (%tls-error "cannot initialize TLS context"))
+             ;; SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_3_VERSION and
+             ;; SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER for relocating GC.
+             (unless (and (= 1 (%tls-context-control ctx 123 #x0304 0))
+                          (logbitp 1 (%tls-context-control ctx 33 2 0)))
+               (%tls-error "TLS 1.3 unavailable"))
+             (%tls-set-verify ctx 1 0)
+             (unless (= 1 (if ca-file
+                              (%tls-set-roots ctx (namestring ca-file) 0)
+                              (%tls-default-roots ctx)))
+               (%tls-error "cannot load TLS trust roots"))
+             (setf ssl (%tls-new ctx))
+             (unless (and (plusp ssl) (= 1 (%tls-bind-fd ssl fd)))
+               (%tls-error "cannot bind TLS stream"))
+             (%tls-identity ssl host)
+             (setf ready t)
+             (values #'read-input #'write-output #'release (lambda () interest)))
+        (unless ready (release))))))

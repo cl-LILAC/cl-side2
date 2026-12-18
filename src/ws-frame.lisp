@@ -348,13 +348,17 @@ Initialized to NIL at load/dump time and seeded once from /dev/urandom on first 
                                         key)
   "Build an RFC 6455 client HTTP/1.1 Upgrade request.
 Returns (values request-octets key-b64 expected-accept).
-Never allows query-string tokens on side2.v2 (always uses Authorization: Bearer)."
-  (when (and (stringp subprotocol)
-             (string= subprotocol +ws-subprotocol-v2+)
-             (%path-has-query-token-p path))
-    (error 'side2-protocol-error
-           :host host
-           :reason "query-string token is forbidden on side2.v2; use Authorization: Bearer header"))
+Tokens must be carried in the Authorization header."
+  (when (%path-has-query-token-p path)
+    (error 'side2-protocol-error :reason "URL credentials are forbidden"))
+  (flet ((invalid (s)
+           (and s (or (not (stringp s))
+                      (some (lambda (c) (or (< (char-code c) 32)
+                                            (> (char-code c) 126))) s)))))
+    (when (or (invalid path) (invalid host) (invalid token) (invalid key)
+              (invalid subprotocol) (find #\Space path) (find #\Space host)
+              (some (lambda (h) (or (invalid (car h)) (invalid (cdr h)))) extra-headers))
+      (error 'side2-protocol-error :reason "invalid WebSocket handshake field")))
   (let* ((k (or key (base64-encode (%ws-handshake-random-bytes 16))))
          (expected (ws-expected-accept k))
          (host-hdr (if port (format nil "~A:~D" host port) host))

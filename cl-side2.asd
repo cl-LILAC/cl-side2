@@ -29,7 +29,8 @@
   ((:module "src"
     :serial t
     :components
-    ((:file "socket-io")
+    ((:file "tls")
+     (:file "socket-io")
      (:file "ws-unix")
      (:file "ws-tcp")))))
 

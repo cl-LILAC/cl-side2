@@ -39,25 +39,31 @@
                                    (require-subprotocol (string= subprotocol +ws-subprotocol-v2+))
                                    token
                                    extra-headers
-                                   tls-wrapper
+                                   (tls-wrapper :openssl) tls-ca-file
                                    (stagger-ms 250)
                                    (connect-timeout-ms 5000)
                                    (handshake-timeout-ms *default-handshake-timeout-ms*)
                                    (max-send-queue-bytes *default-max-send-queue-bytes*))
   "Construct an AF_INET WebSocket transport with Happy-Eyeballs multi-endpoint racing.
 Supply :URL, :URLS, or :ENDPOINTS (list of WS-ENDPOINT).
-If any endpoint uses TLS (wss:// or :tls-p t) and :TLS-WRAPPER is NIL, connect FAILS CLOSED."
+WSS uses OpenSSL and system trust or the supplied :TLS-CA-FILE. A custom
+:TLS-WRAPPER must verify its peer. Explicit NIL disables TLS and fails closed."
   (let ((eps (append (parse-ws-urls url)
                      (parse-ws-urls urls)
                      (parse-ws-urls endpoints))))
     (when (null eps)
       (error 'side2-transport-error :kind :config :reason "ws-tcp-transport requires at least one endpoint"))
-    (when (and (stringp subprotocol) (string= subprotocol +ws-subprotocol-v2+))
-      (dolist (ep eps)
-        (when (%path-has-query-token-p (ws-endpoint-path ep))
-          (error 'side2-protocol-error
-                 :host (ws-endpoint-host ep)
-                 :reason "query-string token is forbidden on side2.v2; pass :token for Authorization: Bearer"))))
+    (validate-ws-endpoints eps)
+    (when (and tls-ca-file (not (every #'ws-endpoint-tls-p eps)))
+      (error 'side2-transport-error :kind :config :reason "a TLS trust file requires WSS"))
+    (when (eq tls-wrapper :openssl)
+      (setf tls-wrapper
+            (lambda (sock endpoint)
+              (when (ws-endpoint-expected-pin endpoint)
+                (error 'side2-transport-error :kind :config
+                       :reason "the default CA verifier cannot enforce custom pins"))
+              (open-verified-tls-io (sb-bsd-sockets:socket-file-descriptor sock)
+                                    (ws-endpoint-host endpoint) :ca-file tls-ca-file))))
     (make-instance 'ws-tcp-transport
                    :endpoints eps
                    :subprotocol subprotocol
@@ -98,6 +104,8 @@ If any endpoint uses TLS (wss:// or :tls-p t) and :TLS-WRAPPER is NIL, connect F
 
 (defun %resolve-ipv4-address (host)
   "Resolve dotted IPv4 literal or hostname to a 4-byte (unsigned-byte 8) vector."
+  (when (string-equal host "localhost")
+    (return-from %resolve-ipv4-address #(127 0 0 1)))
   (let ((parts nil)
         (start 0)
         (len (length host)))
@@ -166,28 +174,37 @@ Rejects stale attempts whose generation does not match TR's current generation."
           (%tr-path tr) (ws-endpoint-path ep)
           (%tr-host-header tr) (ws-endpoint-host ep)
           (%tr-port-header tr) (ws-endpoint-port ep))
-    ;; Fail-closed TLS wrapping before disclosing any token or HTTP Upgrade bytes!
-    (when (ws-endpoint-tls-p ep)
-      (let ((wrapper (tcp-transport-tls-wrapper tr)))
-        (unless wrapper
-          (%tr-reset-io-state tr)
-          (setf (%tr-state tr) :failed)
-          (error 'side2-transport-error
-                 :kind :tls-unavailable
-                 :host (ws-endpoint-host ep)
-                 :reason "TLS (wss://) requested without a verified TLS backend; refusing cleartext downgrade"))
-        (multiple-value-bind (rfn wfn cfn) (funcall wrapper sock ep)
-          (setf (%tr-read-fn tr) rfn
-                (%tr-write-fn tr) wfn
-                (%tr-close-fn tr) cfn))))
-    (%tr-begin-handshake tr now-ms)
-    t))
+    (handler-case
+        (progn
+          (when (ws-endpoint-tls-p ep)
+            (let ((wrapper (tcp-transport-tls-wrapper tr)))
+              (unless wrapper
+                (error 'side2-transport-error :kind :tls-unavailable
+                       :reason "verified TLS transport is required"))
+              (multiple-value-bind (rfn wfn cfn ifn) (funcall wrapper sock ep)
+                (setf (%tr-close-fn tr) cfn)
+                ;; Missing hooks must never fall back to the raw socket methods.
+                (unless (and (functionp rfn) (functionp wfn) (functionp cfn)
+                             (or (null ifn) (functionp ifn)))
+                  (error 'side2-transport-error :kind :tls :reason "incomplete TLS adapter"))
+                (setf (%tr-read-fn tr) rfn (%tr-write-fn tr) wfn
+                      (%tr-interest-fn tr) ifn))))
+          (%tr-begin-handshake tr now-ms)
+          t)
+      (error (e)
+        (%tr-reset-io-state tr)
+        (setf (%tr-state tr) :failed)
+        (if (typep e 'side2-error)
+            (error e)
+            (error 'side2-transport-error :kind :connect
+                   :reason "connection setup failed"))))))
 
 (defmethod transport-connect ((tr ws-tcp-transport))
   (%tcp-close-all-attempts tr)
   (%tr-reset-io-state tr)
   (incf (%tr-generation tr))
-  ;; Validate fail-closed TLS policy upfront if ALL endpoints require TLS and no wrapper is configured
+  (validate-ws-endpoints (tcp-transport-endpoints tr)
+                         :authenticated (or (plusp (length (%tr-token tr))) (%tr-extra-headers tr)))
   (when (and (every #'ws-endpoint-tls-p (tcp-transport-endpoints tr))
              (null (tcp-transport-tls-wrapper tr)))
     (setf (%tr-state tr) :failed)

@@ -222,6 +222,8 @@
    #:transport-connect
    #:transport-fd
    #:open-ws-stream
+   #:open-verified-tls-io
+   #:validate-ws-endpoints
    #:transport-wants-write-p
    #:transport-fds
    #:transport-next-deadline-ms

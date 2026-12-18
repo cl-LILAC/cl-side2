@@ -721,9 +721,23 @@
 ;;; 6. WS-TCP Happy-Eyeballs Racing & Fail-Closed TLS Hook Tests
 ;;; ============================================================================
 
+(deftest test-ws-protected-endpoints
+  (check-signals side2-transport-error
+    (make-ws-tcp-transport :urls '("ws://127.0.0.1/v2" "wss://example.test/v2")))
+  (check-signals side2-transport-error
+    (transport-connect (make-ws-tcp-transport :url "ws://192.0.2.1:8786/v2" :token "fixture")))
+  (check-signals side2-protocol-error
+    (ws-build-handshake-request :path "/v1?token=fixture" :subprotocol +ws-subprotocol-v1+))
+  (check-signals side2-protocol-error
+    (ws-build-handshake-request :token (format nil "fixture~C~CX-Extra: invalid" #\Return #\Newline)))
+  (handler-case
+      (progn (parse-ws-url "wss://host.test:bad/v2?token=private-marker")
+             (error "malformed URL accepted"))
+    (side2-error (e) (check (not (search "private-marker" (princ-to-string e)))))))
+
 (deftest test-ws-tcp-fail-closed-tls-and-happy-eyeballs
   ;; 1) Fail-closed TLS: wss:// without tls-wrapper MUST error, NEVER downgrade!
-  (let ((tls-tr (make-ws-tcp-transport :url "wss://127.0.0.1:8782/v2")))
+  (let ((tls-tr (make-ws-tcp-transport :url "wss://127.0.0.1:8782/v2" :tls-wrapper nil)))
     (handler-case
         (progn (transport-connect tls-tr)
                (error "wss:// without tls-wrapper must fail closed"))
@@ -788,12 +802,12 @@
   (check-signals side2-protocol-error
     (make-ws-tcp-transport :url "ws://127.0.0.1:8786/v2?token=leak" :subprotocol +ws-subprotocol-v2+))
   ;; 4) Multi-endpoint comma-separated URL parsing (LAN + Tailscale)
-  (let ((eps (parse-ws-urls "ws://192.168.1.32:8786/v2, ws://100.96.43.31:8786/v2")))
+  (let ((eps (parse-ws-urls "ws://192.0.2.12:8786/v2, ws://198.51.100.22:8786/v2")))
     (check-equal 2 (length eps))
-    (check-equal "192.168.1.32" (ws-endpoint-host (first eps)))
+    (check-equal "192.0.2.12" (ws-endpoint-host (first eps)))
     (check-equal 8786 (ws-endpoint-port (first eps)))
     (check-equal "/v2" (ws-endpoint-path (first eps)))
-    (check-equal "100.96.43.31" (ws-endpoint-host (second eps)))
+    (check-equal "198.51.100.22" (ws-endpoint-host (second eps)))
     (check-equal "/v2" (ws-endpoint-path (second eps)))))
 
 (deftest test-flat-shells-legacy-split-skip-and-shell-rpcs
@@ -1304,6 +1318,7 @@
   (test-stream-readiness-and-deadlines)
   (test-stream-handshake-failure)
   (test-ws-unix-transport-end-to-end)
+  (test-ws-protected-endpoints)
   (test-ws-tcp-fail-closed-tls-and-happy-eyeballs)
   (format t "~&~%Summary: ~D passed, ~D failed~%" *pass-count* *fail-count*)
   (when (> *fail-count* 0)

@@ -35,9 +35,13 @@
         (if (and colon (not (position #\] hostport :start colon)))
             (let ((p (ignore-errors (parse-integer hostport :start (1+ colon)))))
               (unless (and (integerp p) (<= 1 p 65535))
-                (error 'side2-protocol-error :reason (format nil "invalid port in WS URL ~S" url)))
+                (error 'side2-protocol-error :reason "invalid port in WS URL"))
               (values (string-trim "[]" (subseq hostport 0 colon)) p))
             (values (string-trim "[]" hostport) default-port))
+      (when (or (zerop (length host)) (find #\@ host) (find #\? host)
+                (some (lambda (c) (< (char-code c) 33)) host)
+                (and (eq s rest) (search "://" s)))
+        (error 'side2-protocol-error :reason "invalid WebSocket host or scheme"))
       (make-ws-endpoint :host host :port port :path path :tls-p tls-p))))
 
 (defun parse-ws-urls (spec)
@@ -66,7 +70,25 @@ into a list of WS-ENDPOINT structs."
              nconc (parse-ws-urls item)))
       (t
        (error 'side2-transport-error :kind :config
-              :reason (format nil "unsupported WS endpoint spec: ~S" spec))))))
+              :reason "unsupported WS endpoint spec")))))
+
+(defun validate-ws-endpoints (endpoints &key authenticated)
+  "Reject a mixed TLS/cleartext route or a URL credential before any dial."
+  (when (and (some #'ws-endpoint-tls-p endpoints)
+             (not (every #'ws-endpoint-tls-p endpoints)))
+    (error 'side2-transport-error :kind :config
+           :reason "all WebSocket alternatives must use the same encryption policy"))
+  (dolist (ep endpoints)
+    (when (%path-has-query-token-p (ws-endpoint-path ep))
+      (error 'side2-protocol-error :reason "use an Authorization header instead of a URL credential"))
+    (when (and authenticated (not (ws-endpoint-tls-p ep))
+               (not (member (ws-endpoint-host ep) '("127.0.0.1" "::1" "localhost")
+                            :test #'string-equal)))
+      (error 'side2-transport-error :kind :config
+             :reason "network credentials require WSS or a loopback tunnel"))
+    (when (and (ws-endpoint-expected-pin ep) (not (ws-endpoint-tls-p ep)))
+      (error 'side2-transport-error :kind :config :reason "a pinned endpoint requires WSS")))
+  endpoints)
 
 (defparameter *default-max-send-queue-bytes* (* 4 1024 1024))
 (defparameter *default-handshake-timeout-ms* 5000)
@@ -109,6 +131,7 @@ into a list of WS-ENDPOINT structs."
    ;; Optional custom raw I/O hooks (used by TLS wrapper in Phase 3 without changing framing logic)
    (read-fn              :initarg :read-fn              :initform nil :accessor %tr-read-fn)
    (write-fn             :initarg :write-fn             :initform nil :accessor %tr-write-fn)
+   (interest-fn          :initarg :interest-fn         :initform nil :accessor %tr-interest-fn)
    (close-fn             :initarg :close-fn             :initform nil :accessor %tr-close-fn)))
 
 (defmethod transport-state ((tr ws-stream-transport))
@@ -136,6 +159,7 @@ into a list of WS-ENDPOINT structs."
         (%tr-read-fn tr) nil
         (%tr-write-fn tr) nil
         (%tr-close-fn tr) nil
+        (%tr-interest-fn tr) nil
         (%tr-expected-accept tr) nil
         (%tr-negotiated-protocol tr) nil
         (%tr-handshake-deadline tr) nil
@@ -202,17 +226,19 @@ into a list of WS-ENDPOINT structs."
 ;;; ============================================================================
 
 (defun open-ws-stream (fd read-fn write-fn close-fn
-                       &key (host "localhost") port (path "/v2") token
+                       &key (host "localhost") port (path "/v2") token interest-fn
                          (subprotocol +ws-subprotocol-v2+) (require-subprotocol t)
                          (handshake-timeout-ms *default-handshake-timeout-ms*)
                          (ping-interval-ms *default-ping-interval-ms*))
   "Take ownership of an already connected FD and begin a WebSocket upgrade.
 READ-FN fills an octet vector and returns count and :OK, :AGAIN or :EOF.
 WRITE-FN takes octets, start and end and returns a positive count or :AGAIN.
-CLOSE-FN takes no arguments. Signal SIDE2-ERROR on other I/O failures.
+CLOSE-FN takes no arguments. An optional INTEREST-FN returns :READ or :WRITE
+to override readiness during TLS negotiation. Signal SIDE2-ERROR on failures.
 Drive the returned transport with TRANSPORT-POLL until :OPEN or :ERROR."
   (let ((tr (make-instance 'ws-stream-transport
                            :fd fd :read-fn read-fn :write-fn write-fn :close-fn close-fn
+                           :interest-fn interest-fn
                            :generation 1 :host-header host :port-header port :path path
                            :token token :subprotocol subprotocol
                            :require-subprotocol require-subprotocol
@@ -223,7 +249,10 @@ Drive the returned transport with TRANSPORT-POLL until :OPEN or :ERROR."
       (error (e) (%tr-reset-io-state tr) (error e)))))
 
 (defmethod transport-wants-write-p ((tr ws-stream-transport))
-  (not (null (%tr-tx-queue tr))))
+  (case (and (%tr-interest-fn tr) (funcall (%tr-interest-fn tr)))
+    (:read nil)
+    (:write t)
+    (otherwise (not (null (%tr-tx-queue tr))))))
 
 (defmethod transport-next-deadline-ms ((tr ws-stream-transport) now-ms)
   (declare (ignore now-ms))
@@ -295,9 +324,8 @@ Drive the returned transport with TRANSPORT-POLL until :OPEN or :ERROR."
   (let ((events nil))
     (handler-case
         (progn
-          ;; Flush pending outbound bytes first
-          (%tr-flush-tx tr)
-          ;; Check handshake timeout
+          ;; Expiry wins over a late handshake. Never release queued
+          ;; credentials to a connection after its deadline.
           (when (and (eq (%tr-state tr) :handshaking)
                      (%tr-handshake-deadline tr)
                      (>= now-ms (%tr-handshake-deadline tr)))
@@ -305,6 +333,7 @@ Drive the returned transport with TRANSPORT-POLL until :OPEN or :ERROR."
                    :kind :timeout
                    :host (%tr-host-header tr)
                    :reason "WebSocket handshake timed out"))
+          (%tr-flush-tx tr)
           ;; Drain available inbound bytes
           (let ((scratch (%tr-rx-scratch tr)))
             (loop
