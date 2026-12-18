@@ -59,6 +59,21 @@ the welcome advertises `stream_id`. On an older daemon use one connection
 per peer or host-qualified JSON for overlapping session IDs. A single-peer
 client keeps the original binary shape for native grid consumers.
 
+## Requests and replay
+
+`make-client` accepts `:request-timeout-ms` (default 30000). Override it for a
+single `client-send-request` with `:timeout-ms`. An immediate failure signals
+when no error callback is installed. With `:on-error`, the callback runs once
+and dispatch returns NIL. A timed out or disconnected non-idempotent write
+has outcome `:outcome-unknown`. Reconcile it before retrying. A successful
+write with a malformed local projection has outcome `:committed`.
+An exception in a UI or completion callback emits `:callback-error`.
+
+Include `client-next-deadline-ms` when computing waits. `client-poll` expires
+pending requests. Manual message pumps call `client-expire-requests` on ticks.
+Replay validates epoch and sequence order, reduces events and then commits
+the cursor. On `:resync-required` refresh the affected snapshots.
+
 ## Driving the transport
 
 Wait for reads on `transport-fd` and include write readiness while

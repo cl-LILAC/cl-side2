@@ -22,6 +22,7 @@
   (peer-id nil)
   (conn-generation 0 :type integer)
   (non-idempotent-p nil)
+  (deadline-ms 0 :type integer)
   (on-success nil)
   (on-error nil)
   (context nil))
@@ -38,6 +39,7 @@
    (connected-p      :initarg :connected-p      :initform nil  :accessor client-connected-p)
    (conn-generation  :initarg :conn-generation  :initform 0    :accessor client-conn-generation)
    (next-req-id      :initarg :next-req-id      :initform 1    :accessor client-next-req-id)
+   (request-timeout-ms :initarg :request-timeout-ms :initform 30000 :reader client-request-timeout-ms)
    (pending-reqs     :initarg :pending-reqs     :initform (make-hash-table :test #'equal) :accessor client-pending-reqs)
    (drafts           :initarg :drafts           :initform (make-hash-table :test #'equal) :accessor client-drafts)
    (managed-streams-p :initform nil :accessor managed-streams-p)
@@ -49,9 +51,12 @@
    (event-hook       :initarg :event-hook       :initform nil  :accessor client-event-hook)
    (backoff          :initarg :backoff          :initform (make-reconnect-backoff) :accessor client-backoff)))
 
-(defun make-client (&key transport (protocol :v2) event-hook backoff target-peer single-peer-p)
+(defun make-client (&key transport (protocol :v2) event-hook backoff target-peer single-peer-p
+                         (request-timeout-ms 30000))
   "Create a SIDE2-CLIENT with an explicit runtime TRANSPORT (or NIL for pure reducer use)."
+  (check-type request-timeout-ms (integer 1 *))
   (make-instance 'side2-client
+                 :request-timeout-ms request-timeout-ms
                  :transport transport
                  :single-peer-p (or single-peer-p target-peer)
                  :target-peer target-peer
@@ -66,7 +71,18 @@
 (defun %emit-client-event (client kind payload)
   (let ((hook (client-event-hook client)))
     (when hook
-      (funcall hook kind payload))))
+      (handler-case (funcall hook kind payload)
+        (error (condition)
+          ;; A UI projection error cannot unwind a transport poll or re-enter
+          ;; a request completion. Don't log arbitrary callback data.
+          (unless (eq kind :callback-error)
+            (%emit-client-event client :callback-error (list kind condition))))))))
+
+(defun %complete-callback (client function value)
+  (when function
+    (handler-case (funcall function value)
+      (error (condition)
+        (%emit-client-event client :callback-error (list :completion condition))))))
 
 (defun client-pending-count (client)
   (hash-table-count (client-pending-reqs client)))
@@ -502,7 +518,12 @@ Older revisions NEVER overwrite newer revisions of the same uid."
 ;;; Epoch / Cursor Continuity & Forced Resync Check
 ;;; ============================================================================
 
-(defun %update-continuity (client msg)
+(defun %require-resync (client reason)
+  (setf (client-needs-resync-p client) t (client-resync-reason client) reason)
+  (%emit-client-event client :resync-required reason)
+  nil)
+
+(defun %update-continuity (client msg &key (commit t))
   "Check epoch & cursor continuity on incoming events/resume messages.
 Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
   (let* ((fleet (client-fleet client))
@@ -517,18 +538,11 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
                          (jtruthy (jget msg "resync_required"))
                          (jtruthy (jget msg "resync")))))
     (cond
-      (replay-gap
-       (setf (client-needs-resync-p client) t
-             (client-resync-reason client) :replay-gap)
-       (%emit-client-event client :resync-required :replay-gap)
-       nil)
-      ((and incoming-epoch
-            (> (fleet-epoch fleet) 0)
+      (replay-gap (%require-resync client :replay-gap))
+      ((and incoming-epoch (plusp (fleet-epoch fleet))
             (/= incoming-epoch (fleet-epoch fleet)))
-       (setf (client-needs-resync-p client) t
-             (client-resync-reason client) :epoch-mismatch)
-       (%emit-client-event client :resync-required :epoch-mismatch)
-       nil)
+       (%require-resync client :epoch-mismatch))
+      ((not commit) t)
       (t
        (when incoming-epoch
          (setf (fleet-epoch fleet) incoming-epoch))
@@ -697,41 +711,88 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
       (t
        (%emit-client-event client :unknown-event (cons ev-name data))))))
 
-(defun %reduce-response (client msg)
-  (let* ((raw-id (jget msg "id"))
-         (key (when raw-id (%req-id-key raw-id)))
-         (pending (when key (gethash key (client-pending-reqs client))))
-         (ok (jtruthy (jget msg "ok")))
-         (req-name (or (jget msg "request") (jget msg "method") (and pending (pending-request-method pending)) ""))
-         (res (or (jget msg "payload") (jget msg "result")))
-         (err (jget msg "error"))
-         (msg-gen (jget msg "conn_generation")))
-    ;; Discard stale replies explicitly stamped with an older conn_generation
-    (when (and (integerp msg-gen) (/= msg-gen (client-conn-generation client)))
-      (return-from %reduce-response nil))
-    (when pending
-      ;; Discard if pending request belongs to an older connection generation
-      (when (/= (pending-request-conn-generation pending) (client-conn-generation client))
-        (remhash key (client-pending-reqs client))
-        (return-from %reduce-response nil))
-      (remhash key (client-pending-reqs client)))
-    (unless ok
-      (when (and pending (string= req-name "terminal.attach"))
-        ;; An older reply must not retire a replacement stream on the same route.
-        (let ((route (if (client-stream-ids-p client)
-                         (gethash (parse-u64-id raw-id) (client-streams client))
-                         (pending-request-context pending))))
-          (when route (%forget-attachment client route))))
-      (let ((cond-err (make-condition 'side2-rpc-error
-                                      :code (if (hash-table-p err) (or (jget err "code") "error") "error")
-                                      :message (if (hash-table-p err) (or (jget err "message") "request failed") "request failed")
-                                      :outcome :failed
-                                      :request-id raw-id
-                                      :method req-name)))
-        (when (and pending (pending-request-on-error pending))
-          (funcall (pending-request-on-error pending) cond-err))
-        (%emit-client-event client :rpc-error cond-err)
-        (return-from %reduce-response cond-err)))
+(defun %apply-resume (client result &optional context)
+  "Validate the entire reply, then apply its events in wire order. Filtered
+sequences may skip cursor values. A competing live update requires a snapshot."
+  (let* ((fleet (client-fleet client))
+         (before (fleet-cursor fleet))
+         (requested-epoch (first context))
+         (last (or (second context) before)))
+    (handler-case
+        (progn
+          (unless (hash-table-p result) (error "Missing resume payload"))
+          (unless (%update-continuity client result :commit nil)
+            (return-from %apply-resume nil))
+          (let ((epoch (%jget-u64 result "epoch"))
+                (end (%jget-u64 result "cursor"))
+                (events (jget result "events")))
+            (unless (and epoch end (>= end last)
+                         (or (not requested-epoch) (= requested-epoch epoch))
+                         (or (not context) (= (third context) before))
+                         (>= end before) (vectorp events) (not (stringp events)))
+              (return-from %apply-resume (%require-resync client :invalid-replay)))
+            (loop for event across events
+                  for seq = (and (hash-table-p event) (%jget-u64 event "cursor"))
+                  do (unless (and seq (< last seq) (<= seq end)
+                                  (equal "event" (jget event "type"))
+                                  (%non-empty-string (jget event "event"))
+                                  (= epoch (%jget-u64 event "epoch"))
+                                  (hash-table-p (jget event "payload"))
+                                  (not (equal "resync.required" (jget event "event")))
+                                  (%update-continuity client event :commit nil))
+                       (return-from %apply-resume (%require-resync client :invalid-replay)))
+                     (setf last seq))
+            (loop for event across events
+                  do (%reduce-event-payload client (jget event "event")
+                                            (jget event "payload") event))
+            (%update-continuity client result)))
+      (error () (%require-resync client :invalid-replay)))))
+
+(defun %fail-request (client req code message outcome)
+  (let* ((id (pending-request-id req))
+         (method (pending-request-method req))
+         (condition (make-condition 'side2-rpc-error :code code :message message
+                                    :outcome outcome :request-id id :method method)))
+    (when (string= method "terminal.attach")
+      ;; A failed older attach cannot retire a replacement stream.
+      (let ((route (if (client-stream-ids-p client)
+                       (gethash (parse-u64-id id) (client-streams client))
+                       (pending-request-context req))))
+        (when route (%forget-attachment client route))))
+    (%complete-callback client (pending-request-on-error req) condition)
+    (%emit-client-event client :rpc-error condition)
+    condition))
+
+(defun %write-request-p (method non-idempotent-p)
+  (or non-idempotent-p
+      (member method '("space.rename" "tab.rename" "tab.select_shell" "tab.update"
+                       "terminal.resize" "terminal.rename" "terminal.clear_flags"
+                       "terminal.signal") :test #'equal)))
+
+(defun %interrupt-request (client req reason outcome)
+  (if (%write-request-p (pending-request-method req) (pending-request-non-idempotent-p req))
+      (%fail-request client req "outcome_unknown" reason :outcome-unknown)
+      (%fail-request client req (if (eq outcome :timeout) "timeout" "disconnected")
+                     reason outcome)))
+
+(defun client-next-deadline-ms (client)
+  "Return the earliest absolute request deadline or NIL if no requests are pending."
+  (when (plusp (client-pending-count client))
+    (loop for req being the hash-values in (client-pending-reqs client)
+          minimize (pending-request-deadline-ms req))))
+
+(defun client-expire-requests (client &optional (now-ms (monotonic-ms)))
+  "Expire RPCs independently of transport progress. Call from manual event loops."
+  (let ((table (client-pending-reqs client)) (expired nil))
+    (maphash (lambda (key request)
+               (when (>= now-ms (pending-request-deadline-ms request))
+                 (push request expired)
+                 (remhash key table)))
+             table)
+    (dolist (request (nreverse expired))
+      (%interrupt-request client request "request deadline elapsed" :timeout))))
+
+(defun %apply-response (client pending req-name res)
     ;; Apply state updates for well-known successful RPC responses
     (let* ((fleet (client-fleet client))
            (default-peer (fleet-default-peer-id fleet))
@@ -831,10 +892,47 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
                (when (jget res "session_id")
                  (setf (tab-active-session-id tab) (%jget-u64 res "session_id" (tab-active-session-id tab))))))))
         ((string= req-name "resume")
-         (when (hash-table-p res)
-           (%update-continuity client res)))))
-    (when (and pending (pending-request-on-success pending))
-      (funcall (pending-request-on-success pending) res))
+         (%apply-resume client res (pending-request-context pending))))))
+
+(defun %reduce-response (client msg)
+  (let* ((raw-id (jget msg "id"))
+         (key (when raw-id (%req-id-key raw-id)))
+         (pending (when key (gethash key (client-pending-reqs client))))
+         (ok (jtruthy (jget msg "ok")))
+         (req-name (and pending (pending-request-method pending)))
+         (res (or (jget msg "payload") (jget msg "result")))
+         (err (jget msg "error"))
+         (msg-gen (jget msg "conn_generation")))
+    ;; Discard stale replies explicitly stamped with an older conn_generation
+    (when (and (integerp msg-gen) (/= msg-gen (client-conn-generation client)))
+      (return-from %reduce-response nil))
+    ;; No response may mutate the model without a live matching request.
+    (unless pending (return-from %reduce-response nil))
+    (remhash key (client-pending-reqs client))
+    (when (/= (pending-request-conn-generation pending) (client-conn-generation client))
+      (return-from %reduce-response
+        (%interrupt-request client pending "connection replaced" :disconnected)))
+    (when (>= (monotonic-ms) (pending-request-deadline-ms pending))
+      (return-from %reduce-response
+        (%interrupt-request client pending "request deadline elapsed" :timeout)))
+    (unless ok
+      (let ((code (or (and (hash-table-p err) (jget err "code")) "error"))
+            (message (or (and (hash-table-p err) (jget err "message")) "request failed")))
+        (return-from %reduce-response
+          (%fail-request client pending code message
+                         (if (equal code "outcome_unknown") :outcome-unknown :failed)))))
+    (handler-case
+        (%apply-response client pending req-name res)
+      (error ()
+        (%require-resync client :invalid-response)
+        (return-from %reduce-response
+          (%fail-request client pending "invalid_response" "cannot project successful response"
+                         (if (%write-request-p req-name (pending-request-non-idempotent-p pending))
+                             :committed :failed)))))
+    (when (and (string= req-name "resume") (client-needs-resync-p client))
+      (return-from %reduce-response
+        (%fail-request client pending "resync_required" "fresh snapshots required" :failed)))
+    (%complete-callback client (pending-request-on-success pending) res)
     (%emit-client-event client :response (list req-name raw-id res))
     res))
 
@@ -846,11 +944,11 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
           msg)
       msg))
 
-(defun client-handle-message (client msg)
+(defun %handle-message (client msg)
   "Reduce a previously decoded message without another JSON round trip."
   (let ((mtype (and (hash-table-p msg) (jget msg "type"))))
     (unless (stringp mtype)
-      (return-from client-handle-message nil))
+      (return-from %handle-message nil))
     (cond
       ((string= mtype "welcome")
        (%reduce-welcome client msg))
@@ -859,12 +957,17 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
       ;; side2.v2 envelope: {"type": "event", "event": "...", "epoch": ..., "cursor": ..., "payload": {...}}
       ((string= mtype "event")
        ;; Transcript watermarks belong to a file, not the daemon event log.
-       (when (or (equal (jget msg "event") "transcript.entries")
-                 (%update-continuity client msg))
-         (%reduce-event-payload client (or (jget msg "event") "") (event-payload msg) msg)))
+       (let ((ev (jget msg "event")))
+         (cond
+           ((equal ev "transcript.entries")
+            (%reduce-event-payload client ev (event-payload msg) msg))
+           ((equal ev "resync.required") (%require-resync client :replay-gap))
+           ((%update-continuity client msg :commit nil)
+            (%reduce-event-payload client (or ev "") (event-payload msg) msg)
+            (%update-continuity client msg)))))
       ;; side2.v2 resume response/push
-      ((string= mtype "resume")
-       (%update-continuity client msg))
+      ((string= mtype "resume") (%apply-resume client msg))
+      ((string= mtype "resync.required") (%require-resync client :replay-gap))
       ;; side2.phone.v1 inbox.event envelope
       ((string= mtype "inbox.event")
        (let ((ev (or (jget msg "event") "")))
@@ -876,10 +979,18 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
                        "terminal.diff" "transcript.entries" "prompt.created"
                        "prompt.resolved" "fleet.updated" "resync.required")
                :test #'string=)
-       (when (%update-continuity client msg)
-         (%reduce-event-payload client mtype msg msg)))
+       (if (string= mtype "transcript.entries")
+           (%reduce-event-payload client mtype msg msg)
+           (when (%update-continuity client msg :commit nil)
+             (%reduce-event-payload client mtype msg msg)
+             (%update-continuity client msg))))
       (t
        (%emit-client-event client :unknown-message msg)))))
+
+(defun client-handle-message (client msg)
+  "Reduce a decoded message. A bad event must not discard the rest of the poll."
+  (handler-case (%handle-message client msg)
+    (error () (%require-resync client :invalid-event))))
 
 (defun client-handle-text-message (client json-text)
   "Deterministically reduce one UTF-8 JSON text message (supporting BOTH side2.v2 and side2.phone.v1)."
@@ -931,17 +1042,7 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
              (client-pending-reqs client))
     (clrhash (client-pending-reqs client))
     (dolist (req (nreverse in-flight))
-      (let* ((outcome (if (pending-request-non-idempotent-p req)
-                          :outcome-unknown
-                          :disconnected))
-             (err (make-condition 'side2-rpc-error
-                                  :code (if (eq outcome :outcome-unknown) "outcome_unknown" "disconnected")
-                                  :message reason
-                                  :outcome outcome
-                                  :request-id (pending-request-id req)
-                                  :method (pending-request-method req))))
-        (when (pending-request-on-error req)
-          (funcall (pending-request-on-error req) err)))))
+      (%interrupt-request client req reason :disconnected)))
   (%emit-client-event client :disconnected reason)
   client)
 
@@ -954,6 +1055,8 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
   (let ((tr (client-transport client)))
     (unless tr
       (error 'side2-transport-error :kind :no-transport :reason "no transport attached to client"))
+    (when (plusp (client-pending-count client))
+      (client-handle-disconnect client :reason "connection replaced"))
     (transport-connect tr)
     (setf (client-conn-generation client) (transport-generation tr)
           (fleet-conn-generation (client-fleet client)) (transport-generation tr))
@@ -962,16 +1065,21 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
 (defun client-disconnect (client &key (code 1000) (reason "client close") (now-ms (monotonic-ms)))
   "Close CLIENT's transport and fail any in-flight requests cleanly."
   (let ((tr (client-transport client)))
-    (when tr
-      (transport-close tr :code code :reason reason)))
-  (client-handle-disconnect client :reason reason :now-ms now-ms))
+    (unwind-protect
+         (when tr (transport-close tr :code code :reason reason))
+      (client-handle-disconnect client :reason reason :now-ms now-ms)))
+  client)
 
 (defun client-poll (client &optional (now-ms (monotonic-ms)) binary-consumer)
   "Poll and reduce transport events. BINARY-CONSUMER can consume a frame
 directly by returning true, avoiding a second decoded copy in the Lisp grid."
   (let ((tr (client-transport client)))
+    (client-expire-requests client now-ms)
     (unless tr (return-from client-poll nil))
-    (let ((events (transport-poll tr now-ms)))
+    (let ((events (handler-case (transport-poll tr now-ms)
+                    (error (condition)
+                      (client-handle-disconnect client :reason "transport poll failed" :now-ms now-ms)
+                      (error condition)))))
       (dolist (ev events)
         (case (first ev)
           (:open
@@ -987,10 +1095,13 @@ directly by returning true, avoiding a second decoded copy in the Lisp grid."
              (backoff-note-connected (client-backoff client) now-ms)
              (%emit-client-event client :open proto)))
           (:text
-           (client-handle-text-message client (second ev)))
+           (handler-case (client-handle-text-message client (second ev))
+             (side2-protocol-error () (%require-resync client :invalid-event))))
           (:binary
-           (unless (and binary-consumer (funcall binary-consumer (second ev)))
-             (client-handle-binary-frame client (second ev))))
+           (handler-case
+               (unless (and binary-consumer (funcall binary-consumer (second ev)))
+                 (client-handle-binary-frame client (second ev)))
+             (error () (%require-resync client :invalid-frame))))
           (:close
            (client-handle-disconnect client
                                      :reason (format nil "closed (~D ~A)" (second ev) (third ev))
@@ -1006,10 +1117,12 @@ directly by returning true, avoiding a second decoded copy in the Lisp grid."
 ;;; ============================================================================
 
 (defun client-send-request (client method fields
-                            &key non-idempotent-p on-success on-error context peer-id)
+                            &key non-idempotent-p on-success on-error context peer-id
+                              (timeout-ms (client-request-timeout-ms client)))
   "Send a correlated JSON request over CLIENT's transport.
 Returns the request ID (decimal string in :v2, integer in :v1).
 If disconnected, fails immediately with :not-sent (never queues mutations across disconnects)."
+  (check-type timeout-ms (integer 1 *))
   (let ((tr (client-transport client)))
     (unless (and tr (client-connected-p client))
       (let ((err (make-condition 'side2-rpc-error
@@ -1017,8 +1130,10 @@ If disconnected, fails immediately with :not-sent (never queues mutations across
                                  :message "client is not connected"
                                  :outcome :not-sent
                                  :method method)))
-        (when on-error (funcall on-error err))
-        (error err)))
+        (if on-error
+            (progn (%complete-callback client on-error err)
+                   (return-from client-send-request nil))
+            (error err))))
     (let* ((peer-id (or peer-id (client-target-peer client)))
            (num-id (client-next-req-id client))
            (wire-id (if (eq (client-protocol client) :v2)
@@ -1051,18 +1166,36 @@ If disconnected, fails immediately with :not-sent (never queues mutations across
       (setf (gethash key (client-pending-reqs client))
             (make-pending-request :id wire-id
                                   :method method
+                                  :deadline-ms (+ (monotonic-ms) timeout-ms)
                                   :peer-id req-peer
                                   :conn-generation (client-conn-generation client)
                                   :non-idempotent-p non-idempotent-p
                                   :on-success on-success
                                   :on-error on-error
                                   :context req-context))
-      (handler-case
-          (transport-send-text tr (json-stringify ht))
-        (error (e)
-          (remhash key (client-pending-reqs client))
-          (when on-error (funcall on-error e))
-          (error e)))
+      (let ((sending nil))
+        (handler-case
+            (let ((text (json-stringify ht)))
+              (setf sending t)
+              (transport-send-text tr text))
+          (error (condition)
+            (unless (remhash key (client-pending-reqs client))
+              (return-from client-send-request nil))
+            ;; Queue rejection precedes the write. Other send failures can
+            ;; occur after a partial write, so retries are unsafe.
+            (let* ((ambiguous (and sending (%write-request-p method non-idempotent-p)
+                                   (not (typep condition 'side2-backpressure-error))))
+                   (failure (if (and (not ambiguous) (not on-error))
+                                condition
+                                (make-condition 'side2-rpc-error
+                                      :code (if ambiguous "outcome_unknown" "not_sent")
+                                      :message (if ambiguous "write outcome unknown" "request not sent")
+                                      :outcome (if ambiguous :outcome-unknown :not-sent)
+                                      :request-id wire-id :method method))))
+              (if on-error
+                  (progn (%complete-callback client on-error failure)
+                         (return-from client-send-request nil))
+                  (error failure))))))
       (when (and (jget ht "session_id")
                  (member method '("terminal.attach" "terminal.detach") :test #'equal))
         (let ((route (%entity-key (or req-peer (fleet-default-peer-id (client-fleet client)))
@@ -1361,6 +1494,7 @@ plus MODS into (VALUES ghostty-key-int utf8-string) matching side2d Ghostty VT e
     (client-send-request client "resume"
                          (list "epoch" (%encode-wire-id client ep)
                                "cursor" (%encode-wire-id client cur))
+                         :context (list (parse-u64-id ep) (parse-u64-id cur) (fleet-cursor fleet))
                          :peer-id peer-id :on-success on-success :on-error on-error)))
 
 (defun find-transcript (client session-id &key peer-id on-success on-error)

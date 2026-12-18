@@ -255,6 +255,9 @@
    #:client-needs-resync-p
    #:client-resync-reason
    #:client-pending-count
+   #:client-expire-requests
+   #:client-next-deadline-ms
+   #:client-request-timeout-ms
    #:client-attached-session
    #:client-connect
    #:client-disconnect
