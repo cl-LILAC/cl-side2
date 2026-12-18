@@ -5,50 +5,64 @@
 ;; The Linux ABIs supported here use unsigned long for uintptr_t, including
 ;; 32-bit x86. Pin each Lisp buffer only for the duration of the C call.
 (sb-alien:define-alien-type %ssl-pointer sb-alien:unsigned-long)
-(sb-alien:define-alien-routine ("TLS_client_method" %tls-method) %ssl-pointer)
-(sb-alien:define-alien-routine ("SSL_CTX_new" %tls-new-context) %ssl-pointer
-  (method %ssl-pointer))
-(sb-alien:define-alien-routine ("SSL_CTX_free" %tls-free-context) sb-alien:void
-  (ctx %ssl-pointer))
-(sb-alien:define-alien-routine ("SSL_CTX_set_verify" %tls-set-verify) sb-alien:void
-  (ctx %ssl-pointer) (flags sb-alien:int) (callback %ssl-pointer))
-(sb-alien:define-alien-routine ("SSL_CTX_load_verify_locations" %tls-set-roots) sb-alien:int
-  (ctx %ssl-pointer) (file sb-alien:c-string) (dir %ssl-pointer))
-(sb-alien:define-alien-routine ("SSL_CTX_set_default_verify_paths" %tls-default-roots) sb-alien:int
-  (ctx %ssl-pointer))
-(sb-alien:define-alien-routine ("SSL_CTX_ctrl" %tls-context-control) sb-alien:long
-  (ctx %ssl-pointer) (cmd sb-alien:int) (value sb-alien:long) (data %ssl-pointer))
-(sb-alien:define-alien-routine ("SSL_new" %tls-new) %ssl-pointer
-  (ctx %ssl-pointer))
-(sb-alien:define-alien-routine ("SSL_free" %tls-free) sb-alien:void
-  (ssl %ssl-pointer))
-(sb-alien:define-alien-routine ("SSL_set_fd" %tls-bind-fd) sb-alien:int
-  (ssl %ssl-pointer) (fd sb-alien:int))
-(sb-alien:define-alien-routine ("SSL_ctrl" %tls-sni) sb-alien:long
-  (ssl %ssl-pointer) (cmd sb-alien:int) (kind sb-alien:long) (name sb-alien:c-string))
-(sb-alien:define-alien-routine ("SSL_set_hostflags" %tls-host-flags) sb-alien:void
-  (ssl %ssl-pointer) (flags sb-alien:unsigned-int))
-(sb-alien:define-alien-routine ("SSL_set1_host" %tls-set-dns) sb-alien:int
-  (ssl %ssl-pointer) (name sb-alien:c-string))
-(sb-alien:define-alien-routine ("SSL_get0_param" %tls-parameters) %ssl-pointer
-  (ssl %ssl-pointer))
-(sb-alien:define-alien-routine ("X509_VERIFY_PARAM_set1_ip_asc" %tls-set-ip) sb-alien:int
-  (param %ssl-pointer) (name sb-alien:c-string))
-(sb-alien:define-alien-routine ("SSL_connect" %tls-connect) sb-alien:int
-  (ssl %ssl-pointer))
-(sb-alien:define-alien-routine ("SSL_get_verify_result" %tls-verify-result) sb-alien:long
-  (ssl %ssl-pointer))
-(sb-alien:define-alien-routine ("SSL_get0_peer_certificate" %tls-peer-certificate) %ssl-pointer
-  (ssl %ssl-pointer))
-(sb-alien:define-alien-routine ("SSL_get_error" %tls-status) sb-alien:int
-  (ssl %ssl-pointer) (result sb-alien:int))
-(sb-alien:define-alien-routine ("ERR_clear_error" %tls-reset-errors) sb-alien:void)
-(sb-alien:define-alien-routine ("SSL_read" %tls-read) sb-alien:int
-  (ssl %ssl-pointer) (data %ssl-pointer) (size sb-alien:int))
-(sb-alien:define-alien-routine ("SSL_write" %tls-write) sb-alien:int
-  (ssl %ssl-pointer) (data %ssl-pointer) (size sb-alien:int))
-(sb-alien:define-alien-routine ("SSL_shutdown" %tls-shutdown) sb-alien:int
-  (ssl %ssl-pointer))
+(declaim (notinline %tls-symbol))
+(defun %tls-symbol (name)
+  (sb-sys:foreign-symbol-sap name nil))
+
+;; A direct alien declaration fixes up the name at image load on 32-bit
+;; SBCL, even with no WSS users. Resolve through SBCL's linkage table
+;; after %LOAD-OPENSSL. Do not save raw pointers into a dumped image.
+(macrolet ((define-tls-call ((symbol name) result &rest parameters)
+             `(defun ,name ,(mapcar #'first parameters)
+                (sb-alien:alien-funcall
+                 (sb-alien:sap-alien
+                  (%tls-symbol ,symbol)
+                  (function ,result ,@(mapcar #'second parameters)))
+                 ,@(mapcar #'first parameters)))))
+  (define-tls-call ("TLS_client_method" %tls-method) %ssl-pointer)
+  (define-tls-call ("SSL_CTX_new" %tls-new-context) %ssl-pointer
+    (method %ssl-pointer))
+  (define-tls-call ("SSL_CTX_free" %tls-free-context) sb-alien:void
+    (ctx %ssl-pointer))
+  (define-tls-call ("SSL_CTX_set_verify" %tls-set-verify) sb-alien:void
+    (ctx %ssl-pointer) (flags sb-alien:int) (callback %ssl-pointer))
+  (define-tls-call ("SSL_CTX_load_verify_locations" %tls-set-roots) sb-alien:int
+    (ctx %ssl-pointer) (file sb-alien:c-string) (dir %ssl-pointer))
+  (define-tls-call ("SSL_CTX_set_default_verify_paths" %tls-default-roots) sb-alien:int
+    (ctx %ssl-pointer))
+  (define-tls-call ("SSL_CTX_ctrl" %tls-context-control) sb-alien:long
+    (ctx %ssl-pointer) (cmd sb-alien:int) (value sb-alien:long) (data %ssl-pointer))
+  (define-tls-call ("SSL_new" %tls-new) %ssl-pointer
+    (ctx %ssl-pointer))
+  (define-tls-call ("SSL_free" %tls-free) sb-alien:void
+    (ssl %ssl-pointer))
+  (define-tls-call ("SSL_set_fd" %tls-bind-fd) sb-alien:int
+    (ssl %ssl-pointer) (fd sb-alien:int))
+  (define-tls-call ("SSL_ctrl" %tls-sni) sb-alien:long
+    (ssl %ssl-pointer) (cmd sb-alien:int) (kind sb-alien:long) (name sb-alien:c-string))
+  (define-tls-call ("SSL_set_hostflags" %tls-host-flags) sb-alien:void
+    (ssl %ssl-pointer) (flags sb-alien:unsigned-int))
+  (define-tls-call ("SSL_set1_host" %tls-set-dns) sb-alien:int
+    (ssl %ssl-pointer) (name sb-alien:c-string))
+  (define-tls-call ("SSL_get0_param" %tls-parameters) %ssl-pointer
+    (ssl %ssl-pointer))
+  (define-tls-call ("X509_VERIFY_PARAM_set1_ip_asc" %tls-set-ip) sb-alien:int
+    (param %ssl-pointer) (name sb-alien:c-string))
+  (define-tls-call ("SSL_connect" %tls-connect) sb-alien:int
+    (ssl %ssl-pointer))
+  (define-tls-call ("SSL_get_verify_result" %tls-verify-result) sb-alien:long
+    (ssl %ssl-pointer))
+  (define-tls-call ("SSL_get0_peer_certificate" %tls-peer-certificate) %ssl-pointer
+    (ssl %ssl-pointer))
+  (define-tls-call ("SSL_get_error" %tls-status) sb-alien:int
+    (ssl %ssl-pointer) (result sb-alien:int))
+  (define-tls-call ("ERR_clear_error" %tls-reset-errors) sb-alien:void)
+  (define-tls-call ("SSL_read" %tls-read) sb-alien:int
+    (ssl %ssl-pointer) (data %ssl-pointer) (size sb-alien:int))
+  (define-tls-call ("SSL_write" %tls-write) sb-alien:int
+    (ssl %ssl-pointer) (data %ssl-pointer) (size sb-alien:int))
+  (define-tls-call ("SSL_shutdown" %tls-shutdown) sb-alien:int
+    (ssl %ssl-pointer)))
 
 (defvar *openssl-loaded* nil)
 (defvar *openssl-load-lock* (sb-thread:make-mutex :name "cl-side2 TLS initialization"))
