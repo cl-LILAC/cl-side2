@@ -121,3 +121,16 @@ bash cl-side2/tests/run-stack.sh
 
 The runner uses temporary homes and disposable daemons. It requires an
 executable daemon at `side2d/build/side2d` or the path in `SIDE2D`.
+
+## Transcript windows
+
+The synchronous `:transcript-entries` event carries the session. Apply
+`session-transcript-reset-p` first, remove `session-transcript-removed-uids`,
+then apply `session-transcript-changes` by UID and revision. These fields
+describe the latest notification. Use `session-transcript-list` once when
+opening a view. It returns a fresh list in display order.
+
+The cache follows the daemon's `meta.first_display_pos` and keeps at most
+600 entries even with older servers. `session-transcript-truncated-p`
+indicates a partial history. A reset can reuse a previous epoch number,
+for example after the last subscriber closes and reopens a stream.

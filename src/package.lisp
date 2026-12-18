@@ -190,6 +190,11 @@
    #:session-transcript-cursor
    #:session-transcript-entries
    #:session-transcript-list
+   #:session-transcript-first-display-pos
+   #:session-transcript-truncated-p
+   #:session-transcript-changes
+   #:session-transcript-removed-uids
+   #:session-transcript-reset-p
    #:session-display-name
 
    #:side2-question

@@ -447,70 +447,123 @@
 ;;; Transcript Upsert Reducer (epoch, change-cursor, uid, display-pos, rev)
 ;;; ============================================================================
 
+(defconstant +transcript-window-entries+ 600)
+
+(defun %insert-transcript-uid (s entry)
+  (let* ((table (session-transcript-entries s))
+         (cell (list (chat-entry-uid entry)))
+         (tail (%transcript-tail s)))
+    (cond
+      ((null tail) (setf (%transcript-order s) cell (%transcript-tail s) cell))
+      ((%transcript-entry-before-p (gethash (car tail) table) entry)
+       (setf (cdr tail) cell (%transcript-tail s) cell))
+      ;; Late arrivals (e.g. a revised tool during resume) can precede the tail.
+      (t (setf (%transcript-order s)
+               (merge 'list (%transcript-order s) cell #'%transcript-entry-before-p
+                      :key (lambda (uid) (gethash uid table)))
+               (%transcript-tail s) (last (%transcript-order s)))))))
+
+(defun %trim-transcript (s)
+  (let ((table (session-transcript-entries s)))
+    (loop for uid = (first (%transcript-order s))
+          for pos = (and uid (chat-entry-display-pos (gethash uid table)))
+          while (and uid (or (< pos (session-transcript-first-display-pos s))
+                             (> (hash-table-count table) +transcript-window-entries+)))
+          do (pop (%transcript-order s))
+             (remhash uid table)
+             (push uid (session-transcript-removed-uids s))
+             (setf (session-transcript-truncated-p s) t)
+             ;; Legacy streams may omit display positions or reuse a position.
+             (when (and (%transcript-order s)
+                        (< pos (chat-entry-display-pos
+                                (gethash (first (%transcript-order s)) table))))
+               (setf (session-transcript-first-display-pos s)
+                     (max (1+ pos) (session-transcript-first-display-pos s)))))
+    (unless (%transcript-order s) (setf (%transcript-tail s) nil))))
+
+(defun %upsert-transcript-entry (s item)
+  (let* ((key (jget item "uid"))
+         (uid (cond ((stringp key) key) ((integerp key) (format nil "~D" key))))
+         (table (session-transcript-entries s))
+         (prev (and uid (gethash uid table)))
+         (rev (or (%jget-u64 item "rev") (%jget-u64 item "entry_rev") 1))
+         (pos (if prev (chat-entry-display-pos prev) (%jget-u64 item "display_pos" 0)))
+         (cursor (or (%jget-u64 item "change_cursor") (%jget-u64 item "cursor")
+                     (session-transcript-cursor s))))
+    (when (and (plusp (length uid)) (>= pos (session-transcript-first-display-pos s))
+               (or (null prev) (> rev (chat-entry-rev prev))))
+      (let* ((result (jget item "tool_result"))
+             (entry (make-instance
+                     'side2-chat-entry :uid uid :display-pos pos :rev rev
+                     :epoch (or (session-transcript-epoch s) 0) :cursor cursor
+                     :role (or (jget item "role") "")
+                     :kind (or (jget item "tool_category") (jget item "kind") "")
+                     :status (or (jget item "status") "complete")
+                     :text (if (and (stringp result) (plusp (length result))) result
+                               (or (jget item "markdown") (jget item "text") ""))
+                     :detail (or (jget item "tool_summary") (jget item "detail") "")
+                     :tool-name (or (jget item "tool_name") "")
+                     :exit-code (let ((ec (jget item "exit_code"))) (when (integerp ec) ec))
+                     :attachments (let ((att (jget item "images")))
+                                    (when (vectorp att) (coerce att 'list)))
+                     :raw item)))
+        (setf (gethash uid table) entry
+              (session-transcript-cursor s) (max cursor (session-transcript-cursor s)))
+        (unless prev (%insert-transcript-uid s entry))
+        (%trim-transcript s)
+        entry))))
+
 (defun %reduce-transcript-entries (client msg)
-  "Apply a transcript.entries event with monotonic (uid, display-pos, rev) upsert semantics.
-Older revisions NEVER overwrite newer revisions of the same uid."
+  "Apply one bounded window and expose only the changes for this synchronous event."
   (let* ((fleet (client-fleet client))
          (pid (or (jget msg "peer_id") (jget msg "host") (fleet-default-peer-id fleet)))
          (sid (%jget-u64 msg "session_id" 0))
          (s (or (fleet-find-session fleet sid :peer-id pid)
                 (%upsert-session fleet (jhash "peer_id" pid "session_id" sid) pid)))
-         (incoming-epoch (when (jget msg "epoch") (%jget-u64 msg "epoch")))
-         (incoming-cursor (when (or (jget msg "change_cursor") (jget msg "cursor"))
-                            (parse-u64-id (or (jget msg "change_cursor") (jget msg "cursor")))))
-         (reset-p (or (jtruthy (jget msg "reset")) (jtruthy (jget msg "resync_required"))))
-         (entries (jget msg "entries")))
+         (epoch (%jget-u64 msg "epoch"))
+         (old-epoch (and s (session-transcript-epoch s)))
+         (reset (or (jtruthy (jget msg "reset")) (jtruthy (jget msg "resync_required"))))
+         (meta (jget msg "meta"))
+         (floor (and (hash-table-p meta)
+                     (or (%jget-u64 meta "first_display_pos") (%jget-u64 meta "dropped_entries"))))
+         (entries (jget msg "entries"))
+         (changed nil))
     (unless s (return-from %reduce-transcript-entries nil))
-    ;; Epoch mismatch or explicit reset replaces the session's transcript cache cleanly
-    (when (or reset-p
-              (and incoming-epoch
-                   (session-transcript-epoch s)
-                   (/= incoming-epoch (session-transcript-epoch s))))
+    (when (and epoch old-epoch (< epoch old-epoch) (not reset))
+      (return-from %reduce-transcript-entries s))
+    (setf (session-transcript-reset-p s) (or reset (and epoch old-epoch (/= epoch old-epoch)))
+          (session-transcript-removed-uids s) nil
+          (session-transcript-changes s) nil)
+    (when (session-transcript-reset-p s)
       (clrhash (session-transcript-entries s))
-      (setf (session-transcript-cursor s) 0))
-    (when incoming-epoch
-      (setf (session-transcript-epoch s) incoming-epoch))
-    (when (and incoming-cursor (> incoming-cursor (session-transcript-cursor s)))
-      (setf (session-transcript-cursor s) incoming-cursor))
+      (setf (%transcript-order s) nil (%transcript-tail s) nil
+            (session-transcript-cursor s) 0
+            (session-transcript-first-display-pos s) 0
+            (session-transcript-truncated-p s) nil))
+    (%ensure-transcript-order s)
+    (when epoch (setf (session-transcript-epoch s) epoch))
+    (when floor
+      (setf (session-transcript-first-display-pos s)
+            (max floor (session-transcript-first-display-pos s))))
+    (when (or (plusp (session-transcript-first-display-pos s))
+              (and (hash-table-p meta) (jtruthy (jget meta "history_truncated"))))
+      (setf (session-transcript-truncated-p s) t))
+    (%trim-transcript s)
+    (setf (session-transcript-cursor s)
+          (max (session-transcript-cursor s)
+               (or (%jget-u64 msg "change_cursor") (%jget-u64 msg "watermark_cursor")
+                   (%jget-u64 msg "cursor") 0)))
     (when (vectorp entries)
-      (let ((table (session-transcript-entries s))
-            (cur-epoch (or (session-transcript-epoch s) 0)))
-        (loop for item across entries
-              when (hash-table-p item) do
-                (let* ((uid (let ((u (jget item "uid")))
-                              (cond ((stringp u) u)
-                                    ((integerp u) (format nil "~D" u))
-                                    (t ""))))
-                       (rev (or (jget item "rev") (jget item "entry_rev") 1))
-                       (pos (or (jget item "display_pos") 0))
-                       (ecur (if (or (jget item "change_cursor") (jget item "cursor"))
-                                 (parse-u64-id (or (jget item "change_cursor") (jget item "cursor")))
-                                 (session-transcript-cursor s)))
-                       (existing (and (> (length uid) 0) (gethash uid table))))
-                  (when (> (length uid) 0)
-                    ;; Reject stale revisions: older rev NEVER overwrites newer rev!
-                    (when (or (null existing)
-                              (> rev (chat-entry-rev existing)))
-                      (let ((entry (make-instance 'side2-chat-entry
-                                                  :uid uid
-                                                  :display-pos pos
-                                                  :rev rev
-                                                  :epoch cur-epoch
-                                                  :cursor ecur
-                                                  :role (or (jget item "role") "")
-                                                  :kind (or (jget item "tool_category") (jget item "kind") "")
-                                                  :status (or (jget item "status") "complete")
-                                                  :text (or (jget item "markdown") (jget item "text") "")
-                                                  :detail (or (jget item "tool_summary") (jget item "detail") "")
-                                                  :tool-name (or (jget item "tool_name") "")
-                                                  :exit-code (let ((ec (jget item "exit_code")))
-                                                               (when (integerp ec) ec))
-                                                  :attachments (let ((att (jget item "images")))
-                                                                 (when (vectorp att) (coerce att 'list)))
-                                                  :raw item)))
-                        (setf (gethash uid table) entry))
-                      (when (> ecur (session-transcript-cursor s))
-                        (setf (session-transcript-cursor s) ecur))))))))
+      (loop for item across entries when (hash-table-p item)
+            do (let ((entry (%upsert-transcript-entry s item)))
+                 (when entry (push entry changed)))))
+    ;; Coalesce repeated revisions and exclude entries evicted in this very batch.
+    (setf (session-transcript-changes s)
+          (sort (delete-if-not (lambda (e)
+                                 (eq e (gethash (chat-entry-uid e) (session-transcript-entries s))))
+                               changed)
+                #'%transcript-entry-before-p)
+          (session-transcript-removed-uids s) (nreverse (session-transcript-removed-uids s)))
     (%emit-client-event client :transcript-entries s)
     s))
 

@@ -120,6 +120,14 @@
    (scrollback-rows   :initarg :scrollback-rows   :initform nil     :accessor session-scrollback-rows)
    (transcript-epoch  :initarg :transcript-epoch  :initform nil     :accessor session-transcript-epoch)
    (transcript-cursor :initarg :transcript-cursor :initform 0       :accessor session-transcript-cursor)
+   ;; The list holds UIDs, so revising an existing tool never moves it.
+   (transcript-order  :initform nil :accessor %transcript-order)
+   (transcript-tail   :initform nil :accessor %transcript-tail)
+   (transcript-floor  :initform 0 :accessor session-transcript-first-display-pos)
+   (transcript-cut    :initform nil :accessor session-transcript-truncated-p)
+   (transcript-changes :initform nil :accessor session-transcript-changes)
+   (transcript-removed :initform nil :accessor session-transcript-removed-uids)
+   (transcript-reset  :initform nil :accessor session-transcript-reset-p)
    (transcript-entries :initarg :transcript-entries
                        :initform (make-hash-table :test #'equal)
                        :accessor session-transcript-entries)))
@@ -132,17 +140,27 @@
     ((> (length (session-title s)) 0)     (session-title s))
     (t (format nil "term-~D" (session-id s)))))
 
+(defun %transcript-entry-before-p (a b)
+  (let ((pa (chat-entry-display-pos a)) (pb (chat-entry-display-pos b)))
+    (if (= pa pb)
+        (string< (chat-entry-uid a) (chat-entry-uid b))
+        (< pa pb))))
+
+(defun %ensure-transcript-order (s)
+  ;; Also handles pre-existing live sessions and caller-supplied initial tables.
+  (let ((table (session-transcript-entries s)))
+    (when (and (null (%transcript-order s)) (plusp (hash-table-count table)))
+      (setf (%transcript-order s)
+            (sort (loop for uid being the hash-keys of table collect uid)
+                  #'%transcript-entry-before-p :key (lambda (id) (gethash id table)))
+            (%transcript-tail s) (last (%transcript-order s))))))
+
 (defun session-transcript-list (s)
-  "Return ordered list of SIDE2-CHAT-ENTRY objects for session S, sorted by (display-pos, uid)."
-  (let ((items nil))
-    (maphash (lambda (k v) (declare (ignore k)) (push v items))
-             (session-transcript-entries s))
-    (sort items (lambda (a b)
-                  (let ((pa (chat-entry-display-pos a))
-                        (pb (chat-entry-display-pos b)))
-                    (if (= pa pb)
-                        (string< (chat-entry-uid a) (chat-entry-uid b))
-                        (< pa pb)))))))
+  "Return a fresh ordered list of the retained entries. For one :TRANSCRIPT-ENTRIES
+callback use SESSION-TRANSCRIPT-CHANGES, -REMOVED-UIDS and -RESET-P instead."
+  (%ensure-transcript-order s)
+  (let ((table (session-transcript-entries s)))
+    (loop for uid in (%transcript-order s) collect (gethash uid table))))
 
 (defmethod print-object ((s side2-session) stream)
   (print-unreadable-object (s stream :type t)
