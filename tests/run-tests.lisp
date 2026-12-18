@@ -1331,6 +1331,22 @@
             (check-equal "x界BC" (grid-row-text g 1))
             (check-equal 65 (aref (grid-codepoints g) 3))))))))
 
+(deftest test-pending-request-upgrade
+  ;; Exercise the same CLOS update hook as a live Workbench reload.
+  (let* ((c (make-client))
+         (table (cl-side2::client-pending-reqs c))
+         (outcomes nil))
+    (setf (gethash "71" table)
+          (cl-side2::make-pending-request
+           :id "71" :method "terminal.input" :non-idempotent-p t
+           :on-error (lambda (e) (push (side2-rpc-error-outcome e) outcomes))))
+    (update-instance-for-redefined-class c '(cl-side2::request-timeout-ms) nil nil)
+    (check (plusp (client-next-deadline-ms c)))
+    (client-expire-requests c most-positive-fixnum)
+    (client-expire-requests c most-positive-fixnum)
+    (check-equal '(:outcome-unknown) outcomes)
+    (check-equal 0 (client-pending-count c))))
+
 (deftest test-request-completion-and-timeouts
   (let* ((tr (make-mock-transport))
          (c (make-client :transport tr :request-timeout-ms 20000))
@@ -1447,6 +1463,7 @@
   (format t "~&=== cl-side2 Pure-CL Test Suite ===~%")
   (test-daemon-streams-and-lifecycle)
   (test-desktop-protocol)
+  (test-pending-request-upgrade)
   (test-request-completion-and-timeouts)
   (test-resume-projects-ordered-events)
   (test-bound-fleet-projection)

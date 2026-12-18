@@ -22,10 +22,15 @@
   (peer-id nil)
   (conn-generation 0 :type integer)
   (non-idempotent-p nil)
-  (deadline-ms 0 :type integer)
   (on-success nil)
   (on-error nil)
   (context nil))
+
+;; Preserve the layout of records already owned by a running Workbench.
+;; New requests carry their own deadline. A live reload can upgrade the
+;; original records in place in the pending table without resending them.
+(defstruct (timed-request (:include pending-request))
+  (deadline-ms 0 :type integer))
 
 (defclass side2-client ()
   ((fleet            :initarg :fleet            :initform (make-instance 'side2-fleet) :accessor client-fleet)
@@ -50,6 +55,26 @@
    (resync-reason    :initarg :resync-reason    :initform nil  :accessor client-resync-reason)
    (event-hook       :initarg :event-hook       :initform nil  :accessor client-event-hook)
    (backoff          :initarg :backoff          :initform (make-reconnect-backoff) :accessor client-backoff)))
+
+(defmethod update-instance-for-redefined-class :after
+    ((client side2-client) added removed previous &rest initargs)
+  (declare (ignore removed previous initargs))
+  (when (member 'request-timeout-ms added)
+    (let ((table (client-pending-reqs client))
+          (due (+ (monotonic-ms) (client-request-timeout-ms client))))
+      (maphash
+       (lambda (key req)
+         (unless (timed-request-p req)
+           (setf (gethash key table)
+                 (make-timed-request
+                  :id (pending-request-id req) :method (pending-request-method req)
+                  :peer-id (pending-request-peer-id req)
+                  :conn-generation (pending-request-conn-generation req)
+                  :non-idempotent-p (pending-request-non-idempotent-p req)
+                  :on-success (pending-request-on-success req)
+                  :on-error (pending-request-on-error req)
+                  :context (pending-request-context req) :deadline-ms due))))
+       table))))
 
 (defun make-client (&key transport (protocol :v2) event-hook backoff target-peer single-peer-p
                          (request-timeout-ms 30000))
@@ -832,13 +857,13 @@ sequences may skip cursor values. A competing live update requires a snapshot."
   "Return the earliest absolute request deadline or NIL if no requests are pending."
   (when (plusp (client-pending-count client))
     (loop for req being the hash-values in (client-pending-reqs client)
-          minimize (pending-request-deadline-ms req))))
+          minimize (timed-request-deadline-ms req))))
 
 (defun client-expire-requests (client &optional (now-ms (monotonic-ms)))
   "Expire RPCs independently of transport progress. Call from manual event loops."
   (let ((table (client-pending-reqs client)) (expired nil))
     (maphash (lambda (key request)
-               (when (>= now-ms (pending-request-deadline-ms request))
+               (when (>= now-ms (timed-request-deadline-ms request))
                  (push request expired)
                  (remhash key table)))
              table)
@@ -965,7 +990,7 @@ sequences may skip cursor values. A competing live update requires a snapshot."
     (when (/= (pending-request-conn-generation pending) (client-conn-generation client))
       (return-from %reduce-response
         (%interrupt-request client pending "connection replaced" :disconnected)))
-    (when (>= (monotonic-ms) (pending-request-deadline-ms pending))
+    (when (>= (monotonic-ms) (timed-request-deadline-ms pending))
       (return-from %reduce-response
         (%interrupt-request client pending "request deadline elapsed" :timeout)))
     (unless ok
@@ -1217,15 +1242,15 @@ If disconnected, fails immediately with :not-sent (never queues mutations across
                   (cons (or req-peer (fleet-default-peer-id (client-fleet client)))
                         (parse-u64-id raw-sid))))))
       (setf (gethash key (client-pending-reqs client))
-            (make-pending-request :id wire-id
-                                  :method method
-                                  :deadline-ms (+ (monotonic-ms) timeout-ms)
-                                  :peer-id req-peer
-                                  :conn-generation (client-conn-generation client)
-                                  :non-idempotent-p non-idempotent-p
-                                  :on-success on-success
-                                  :on-error on-error
-                                  :context req-context))
+            (make-timed-request :id wire-id
+                                :method method
+                                :deadline-ms (+ (monotonic-ms) timeout-ms)
+                                :peer-id req-peer
+                                :conn-generation (client-conn-generation client)
+                                :non-idempotent-p non-idempotent-p
+                                :on-success on-success
+                                :on-error on-error
+                                :context req-context))
       (let ((sending nil))
         (handler-case
             (let ((text (json-stringify ht)))
