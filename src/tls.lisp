@@ -111,6 +111,21 @@
               (and (= 1 (%tls-sni ssl 55 0 host)) (= 1 (%tls-set-dns ssl host))))
     (%tls-error "failed to configure server identity verification")))
 
+(defun %ensure-writable-octets (buf &optional (len (length buf)))
+  "Touch one byte per 4 KiB page of BUF before a foreign read(2)/SSL_read call.
+On SBCL gencgc without soft card marks (e.g., 32-bit x86), promoted pages may be
+mprotect(PROT_READ); kernel copy_to_user() then fails with EFAULT instead of
+raising SIGSEGV for the GC write barrier."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buf)
+           (type fixnum len))
+  (let ((n (min len (length buf))))
+    (declare (type fixnum n))
+    (when (> n 0)
+      (loop for i of-type fixnum from 0 below n by 4096
+            do (setf (aref buf i) 0))
+      (setf (aref buf (the fixnum (1- n))) 0)))
+  (values))
+
 (defun open-verified-tls-io (fd host &key ca-file)
   "Wrap nonblocking FD with verified TLS 1.3 for HOST. CA-FILE, if provided,
 replaces the system trust roots. Return read, write, release and readiness
@@ -156,6 +171,7 @@ All operations are nonblocking. Only the first write drives the handshake."
                  (return-from read-input (values 0 :again)))
                (%tls-reset-errors)
                (let ((n (sb-sys:with-pinned-objects (buf)
+                          (%ensure-writable-octets buf)
                           (%tls-read ssl (sb-sys:sap-int (sb-sys:vector-sap buf)) (length buf)))))
                  (setf interest nil)
                  (cond ((plusp n) (values n :ok))

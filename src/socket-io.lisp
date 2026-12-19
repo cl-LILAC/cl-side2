@@ -59,9 +59,10 @@
   (let ((sock (%tr-socket tr)))
     (unless sock
       (return-from %tr-raw-read (values 0 :eof)))
-    ;; The receive buffer already belongs to the transport. Read straight
-    ;; into it, avoiding condition construction on every idle EAGAIN.
+    ;; The receive buffer already belongs to the transport. Touch its pages
+    ;; before read(2) so gencgc PROT_READ write barriers cannot trigger EFAULT.
     (sb-sys:with-pinned-objects (scratch)
+      (%ensure-writable-octets scratch)
       (let ((n (%read-socket (sb-bsd-sockets:socket-file-descriptor sock)
                              (sb-sys:sap-int (sb-sys:vector-sap scratch)) (length scratch))))
         (cond ((zerop n) (values 0 :eof))
