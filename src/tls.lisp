@@ -9,16 +9,34 @@
 (defun %tls-symbol (name)
   (sb-sys:foreign-symbol-sap name nil))
 
+(defvar *openssl-loaded* nil)
+(defvar *openssl-load-lock* (sb-thread:make-mutex :name "cl-side2 TLS initialization"))
+(defvar *tls-sap-vars* nil)
+
+(defun %reset-tls-cache ()
+  "Clear cached OpenSSL foreign pointers before saving a Lisp image."
+  (setf *openssl-loaded* nil)
+  (dolist (var *tls-sap-vars*)
+    (setf (symbol-value var) nil)))
+
+(pushnew '%reset-tls-cache sb-ext:*save-hooks*)
+
 ;; A direct alien declaration fixes up the name at image load on 32-bit
 ;; SBCL, even with no WSS users. Resolve through SBCL's linkage table
-;; after %LOAD-OPENSSL. Do not save raw pointers into a dumped image.
+;; after %LOAD-OPENSSL, cache each SAP for the running process, and clear
+;; all cached pointers in SB-EXT:*SAVE-HOOKS* before dumping an image.
 (macrolet ((define-tls-call ((symbol name) result &rest parameters)
-             `(defun ,name ,(mapcar #'first parameters)
-                (sb-alien:alien-funcall
-                 (sb-alien:sap-alien
-                  (%tls-symbol ,symbol)
-                  (function ,result ,@(mapcar #'second parameters)))
-                 ,@(mapcar #'first parameters)))))
+             (let ((cache-var (intern (format nil "*TLS-SAP-~A*" name) (symbol-package name))))
+               `(progn
+                  (defvar ,cache-var nil)
+                  (pushnew ',cache-var *tls-sap-vars*)
+                  (defun ,name ,(mapcar #'first parameters)
+                    (let ((sap (or ,cache-var (setf ,cache-var (%tls-symbol ,symbol)))))
+                      (sb-alien:alien-funcall
+                       (sb-alien:sap-alien
+                        sap
+                        (function ,result ,@(mapcar #'second parameters)))
+                       ,@(mapcar #'first parameters))))))))
   (define-tls-call ("TLS_client_method" %tls-method) %ssl-pointer)
   (define-tls-call ("SSL_CTX_new" %tls-new-context) %ssl-pointer
     (method %ssl-pointer))
@@ -63,9 +81,6 @@
     (ssl %ssl-pointer) (data %ssl-pointer) (size sb-alien:int))
   (define-tls-call ("SSL_shutdown" %tls-shutdown) sb-alien:int
     (ssl %ssl-pointer)))
-
-(defvar *openssl-loaded* nil)
-(defvar *openssl-load-lock* (sb-thread:make-mutex :name "cl-side2 TLS initialization"))
 
 (defun %load-openssl ()
   (sb-thread:with-mutex (*openssl-load-lock*)
