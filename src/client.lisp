@@ -358,6 +358,16 @@
       (when (stringp state) (setf (session-state s) state)))
     (when (stringp (jget obj "detail"))
       (setf (session-detail s) (jget obj "detail")))
+    ;; A question can coexist with work. Partial status and unread updates
+    ;; often arrive independently and must not clear a pending question.
+    (when (hash-table-p ag)
+      (multiple-value-bind (v found) (gethash "question_pending" ag)
+        (when found (setf (session-question-pending s) (jtruthy v)))))
+    (multiple-value-bind (v found) (gethash "question_pending" obj)
+      (when found (setf (session-question-pending s) (jtruthy v))))
+    (when (or (not (session-alive s)) (member lifecycle '(:removed :exited))
+              (equal "exited" (session-state s)))
+      (setf (session-question-pending s) nil))
     (cond
       ((eq lifecycle :removed)
        (setf (session-alive s) nil

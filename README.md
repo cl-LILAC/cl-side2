@@ -59,6 +59,11 @@ the welcome advertises `stream_id`. On an older daemon use one connection
 per peer or host-qualified JSON for overlapping session IDs. A single-peer
 client keeps the original binary shape for native grid consumers.
 
+`session-question-pending` reports a visible asynchronous question independently
+of `session-state`. A working session can need a reply. The flag defaults to
+NIL on older servers and survives unrelated partial updates. It carries no
+question text and does not create an answerable Side2 prompt.
+
 ## Requests and replay
 
 `make-client` accepts `:request-timeout-ms` (default 30000). Override it for a

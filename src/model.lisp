@@ -105,6 +105,7 @@
    (harness           :initarg :harness           :initform "shell" :accessor session-harness)
    (state             :initarg :state             :initform "idle"  :accessor session-state)
    (detail            :initarg :detail            :initform ""      :accessor session-detail)
+   (question-pending  :initarg :question-pending :initform nil     :accessor session-question-pending)
    (alive             :initarg :alive             :initform t       :accessor session-alive)
    (lifecycle         :initarg :lifecycle         :initform :active :accessor session-lifecycle)
    (exit-status       :initarg :exit-status       :initform -1      :accessor session-exit-status)

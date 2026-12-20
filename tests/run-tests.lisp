@@ -345,6 +345,22 @@
       (check-equal 1 (length (fleet-list-tabs f :space-id 1)))
       (check-equal 1 (length (fleet-list-questions f)))
 
+      ;; Pending questions are orthogonal to lifecycle and partial updates.
+      (let* ((fleet (client-fleet (make-client)))
+             (q (cl-side2::%upsert-session fleet (jhash "session_id" "7" "agent_state" "working"
+                                                        "question_pending" :true) "peer")))
+        (check (not (session-question-pending s)))
+        (check (session-question-pending q))
+        (check-equal "working" (session-state q))
+        (cl-side2::%upsert-session fleet (jhash "session_id" "7" "unread" :false) "peer")
+        (check (session-question-pending q))
+        (cl-side2::%upsert-session fleet (jhash "session_id" "7" "question_pending" :false) "peer")
+        (check (not (session-question-pending q)))
+        (cl-side2::%upsert-session fleet (jhash "session_id" "7" "agent" (jhash "question_pending" :true)) "peer")
+        (check (session-question-pending q))
+        (cl-side2::%upsert-session fleet (jhash "session_id" "7") "peer" :lifecycle :exited)
+        (check (not (session-question-pending q))))
+
       ;; 2) Transcript upsert revision ordering: rev 1 (running) -> rev 2 (complete), stale rev 1 IGNORED!
       (mock-transport-inject-text
        tr

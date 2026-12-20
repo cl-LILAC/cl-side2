@@ -173,6 +173,7 @@
    #:session-harness
    #:session-state
    #:session-detail
+   #:session-question-pending
    #:session-alive
    #:session-lifecycle
    #:session-exit-status
