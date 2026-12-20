@@ -1474,6 +1474,309 @@
         (check (client-needs-resync-p c))
         (check-equal 2 (fleet-cursor fleet))))))
 
+(deftest test-prompt-v2-model-parsing
+  (let* ((tr (make-mock-transport :auto-open-p t))
+         (c (make-client :transport tr :protocol :v2))
+         (f (client-fleet c))
+         (created-events nil))
+    (client-on-event c (lambda (kind payload)
+                         (when (eq kind :prompt-created)
+                           (push payload created-events))))
+    (client-connect c)
+    (client-poll c 100)
+    (client-handle-text-message
+     c (json-stringify (jhash "type" "welcome" "protocol" 2 "peer_id" "hub"
+                              "daemon_id" "123" "epoch" "5" "cursor" "10")))
+
+    ;; 1) Legacy v1 prompt.created (omits schema_version, title, multi_select, allow_custom, custom_placeholder, questions)
+    (client-handle-text-message
+     c (json-stringify
+        (jhash "type" "event" "event" "prompt.created" "epoch" "5" "cursor" "11"
+               "payload" (jhash "daemon_id" "123" "session_id" "42"
+                                "prompt_id" "1" "prompt_epoch" "10"
+                                "question" "Deploy now?"
+                                "options" (vector "Yes" "No")))))
+    (let ((q1 (fleet-find-question f 1 10)))
+      (check q1)
+      (check-equal 1 (question-schema-version q1))
+      (check-equal "" (question-title q1))
+      (check-equal "Deploy now?" (question-text q1))
+      (check-equal '("Yes" "No") (question-options q1))
+      (check (not (question-multi-select-p q1)))
+      (check (not (question-allow-custom-p q1)))
+      (check-equal "" (question-custom-placeholder q1))
+      (check-equal 1 (length (question-items q1)))
+      (let ((item (first (question-items q1))))
+        (check (typep item 'side2-prompt-question))
+        (check-equal "" (prompt-question-id item))
+        (check-equal "" (prompt-question-header item))
+        (check-equal "Deploy now?" (prompt-question-text item))
+        (check (not (prompt-question-multi-select-p item)))
+        (check (not (prompt-question-allow-custom-p item)))
+        (check-equal "" (prompt-question-custom-placeholder item))
+        (check-equal 2 (length (prompt-question-options item)))
+        (check (typep (first (prompt-question-options item)) 'side2-prompt-option))
+        (check-equal "Yes" (prompt-option-label (first (prompt-question-options item))))
+        (check-equal "" (prompt-option-description (first (prompt-question-options item))))
+        (check (not (prompt-option-recommended-p (first (prompt-question-options item)))))
+        (check-equal "No" (prompt-option-label (second (prompt-question-options item))))))
+
+    ;; 2) Rich v2 single-question prompt.created with option metadata
+    (client-handle-text-message
+     c (json-stringify
+        (jhash "type" "event" "event" "prompt.created" "epoch" "5" "cursor" "12"
+               "payload"
+               (jhash "daemon_id" "123" "session_id" "42"
+                      "prompt_id" "7" "prompt_epoch" "19"
+                      "question" "Which auth flow?"
+                      "options" (vector "OAuth" "API Key")
+                      "schema_version" 2
+                      "title" "Authentication"
+                      "multi_select" :false
+                      "allow_custom" :true
+                      "custom_placeholder" "Describe custom auth..."
+                      "questions"
+                      (vector
+                       (jhash "id" "q1"
+                              "header" "Auth"
+                              "question" "Which auth flow?"
+                              "options" (vector (jhash "label" "OAuth"
+                                                       "description" "Standard PKCE flow"
+                                                       "recommended" :true)
+                                                (jhash "label" "API Key"
+                                                       "description" ""
+                                                       "recommended" :false))
+                              "multi_select" :false
+                              "allow_custom" :true
+                              "custom_placeholder" "Describe custom auth..."))))))
+    (let ((q2 (fleet-find-question f 7 19)))
+      (check q2)
+      (check-equal 2 (question-schema-version q2))
+      (check-equal "Authentication" (question-title q2))
+      (check-equal "Which auth flow?" (question-text q2))
+      (check-equal '("OAuth" "API Key") (question-options q2))
+      (check (not (question-multi-select-p q2)))
+      (check (question-allow-custom-p q2))
+      (check-equal "Describe custom auth..." (question-custom-placeholder q2))
+      (check-equal 1 (length (question-items q2)))
+      (let* ((pq (first (question-items q2)))
+             (o1 (first (prompt-question-options pq)))
+             (o2 (second (prompt-question-options pq))))
+        (check-equal "q1" (prompt-question-id pq))
+        (check-equal "Auth" (prompt-question-header pq))
+        (check-equal "Which auth flow?" (prompt-question-text pq))
+        (check (not (prompt-question-multi-select-p pq)))
+        (check (prompt-question-allow-custom-p pq))
+        (check-equal "Describe custom auth..." (prompt-question-custom-placeholder pq))
+        (check-equal "OAuth" (prompt-option-label o1))
+        (check-equal "Standard PKCE flow" (prompt-option-description o1))
+        (check (prompt-option-recommended-p o1))
+        (check-equal "API Key" (prompt-option-label o2))
+        (check-equal "" (prompt-option-description o2))
+        (check (not (prompt-option-recommended-p o2)))))
+
+    ;; 3) Rich v2 batched multi-question (3 items) via prompt.list response
+    ;;    Tests mixed option forms (objects + plain strings), explicit allow_custom: false,
+    ;;    omitted allow_custom (defaults to T in v2), and top-level options fallback.
+    (let ((rid (list-prompts c)))
+      (client-handle-text-message
+       c (json-stringify
+          (jhash "type" "response" "id" rid "request" "prompt.list" "ok" :true
+                 "payload"
+                 (jhash "prompts"
+                        (vector
+                         ;; Legacy v1 prompt in prompt.list
+                         (jhash "prompt_id" "2" "prompt_epoch" "3" "session_id" "42"
+                                "question" "Legacy list item?"
+                                "options" (vector "OK" "Cancel"))
+                         ;; Rich v2 3-question batch
+                         (jhash "daemon_id" "123" "session_id" "42"
+                                "prompt_id" "9" "prompt_epoch" "21"
+                                "schema_version" 2
+                                "title" "Project Setup"
+                                "questions"
+                                (vector
+                                 (jhash "id" "q-lang" "header" "Language"
+                                        "question" "Pick primary language"
+                                        "options" (vector (jhash "label" "Common Lisp"
+                                                                 "description" "SBCL native"
+                                                                 "recommended" :true)
+                                                          (jhash "label" "Rust"
+                                                                 "description" "Cargo workspace"
+                                                                 "recommended" :false))
+                                        "multi_select" :false
+                                        "allow_custom" :false)
+                                 (jhash "id" "q-feat" "header" "Features"
+                                        "question" "Select features"
+                                        "options" (vector "TLS" "Metrics" "Docs")
+                                        "multi_select" :true
+                                        "custom_placeholder" "Extra feature...")
+                                 (jhash "id" "q-notes" "header" "Notes"
+                                        "question" "Any deployment notes?"
+                                        "options" (vector)
+                                        "multi_select" :false
+                                        "allow_custom" :true
+                                        "custom_placeholder" "Multi-line notes")))))))))
+      (let ((ql (fleet-find-question f 2 3))
+            (qb (fleet-find-question f 9 21)))
+        (check ql)
+        (check-equal 1 (question-schema-version ql))
+        (check-equal '("OK" "Cancel") (question-options ql))
+        (check-equal 1 (length (question-items ql)))
+        (check (not (question-allow-custom-p ql)))
+        (check qb)
+        (check-equal 2 (question-schema-version qb))
+        (check-equal "Project Setup" (question-title qb))
+        (check-equal "Pick primary language" (question-text qb))
+        (check-equal '("Common Lisp" "Rust") (question-options qb)
+                     "question-options must fall back to first item option labels")
+        (check-equal 3 (length (question-items qb)))
+        (destructuring-bind (i1 i2 i3) (question-items qb)
+          (check-equal "q-lang" (prompt-question-id i1))
+          (check-equal "Language" (prompt-question-header i1))
+          (check (not (prompt-question-multi-select-p i1)))
+          (check (not (prompt-question-allow-custom-p i1)))
+          (check (prompt-option-recommended-p (first (prompt-question-options i1))))
+          (check-equal "q-feat" (prompt-question-id i2))
+          (check-equal "Features" (prompt-question-header i2))
+          (check (prompt-question-multi-select-p i2))
+          (check (prompt-question-allow-custom-p i2)
+                 "omitted allow_custom in v2 must default to T")
+          (check-equal "Extra feature..." (prompt-question-custom-placeholder i2))
+          (check-equal '("TLS" "Metrics" "Docs")
+                       (mapcar #'prompt-option-label (prompt-question-options i2)))
+          (check-equal "q-notes" (prompt-question-id i3))
+          (check-equal "Notes" (prompt-question-header i3))
+          (check (null (prompt-question-options i3)))
+          (check (prompt-question-allow-custom-p i3))
+          (check-equal "Multi-line notes" (prompt-question-custom-placeholder i3))))
+
+    ;; 4) v2 payload omitting questions array still synthesizes 1 item with allow_custom defaulting to T
+    (client-handle-text-message
+     c (json-stringify
+        (jhash "type" "event" "event" "prompt.created" "epoch" "5" "cursor" "13"
+               "payload" (jhash "prompt_id" "12" "prompt_epoch" "1" "session_id" "42"
+                                "schema_version" 2
+                                "question" "Short v2?"
+                                "options" (vector "A" "B")))))
+    (let ((qs (fleet-find-question f 12 1)))
+      (check qs)
+      (check-equal 2 (question-schema-version qs))
+      (check (question-allow-custom-p qs))
+      (check-equal 1 (length (question-items qs)))
+      (check (prompt-question-allow-custom-p (first (question-items qs)))))
+    (check-equal 3 (length created-events))
+    (client-disconnect c)))
+
+(deftest test-answer-question-v2-encoding-and-roundtrip
+  (let* ((tr (make-mock-transport :auto-open-p t))
+         (c (make-client :transport tr :protocol :v2)))
+    (client-connect c)
+    (client-poll c 100)
+    (flet ((pop-sent-json ()
+             (let ((raw (cdr (mock-transport-pop-sent tr))))
+               (values (json-parse raw) raw))))
+      ;; (a) Legacy :option-index
+      (answer-question c 7 19 :option-index 0 :request-id "req-opt")
+      (multiple-value-bind (msg raw) (pop-sent-json)
+        (declare (ignore raw))
+        (check-equal "prompt.answer" (jget msg "type"))
+        (check-equal "7" (jget msg "prompt_id"))
+        (check-equal "19" (jget msg "prompt_epoch"))
+        (check-equal 0 (jget msg "option_index"))
+        (check-equal "req-opt" (jget msg "request_id"))
+        (check (null (jget msg "cancel")))
+        (check (null (jget msg "selected_indices")))
+        (check (null (jget msg "custom_text")))
+        (check (null (jget msg "answers"))))
+
+      ;; (b) :cancel t -> option_index: -1, cancel: true, request_id
+      (answer-question c 7 19 :cancel t :request-id "req-cancel")
+      (multiple-value-bind (msg raw) (pop-sent-json)
+        (declare (ignore raw))
+        (check-equal "prompt.answer" (jget msg "type"))
+        (check-equal -1 (jget msg "option_index"))
+        (check-equal :true (jget msg "cancel"))
+        (check-equal "req-cancel" (jget msg "request_id")))
+
+      ;; (c) :selected-indices as list and as vector -> JSON array [0,2]
+      (answer-question c 7 19 :selected-indices '(0 2) :request-id "req-sel")
+      (multiple-value-bind (msg raw) (pop-sent-json)
+        (check (search "\"selected_indices\":[0,2]" raw)
+               "selected_indices must serialize as JSON integer array")
+        (check-equal "prompt.answer" (jget msg "type"))
+        (check (null (jget msg "option_index")))
+        (check (null (jget msg "cancel")))
+        (check (equalp #(0 2) (jget msg "selected_indices"))))
+
+      (answer-question c 7 19 :selected-indices #(1 3))
+      (multiple-value-bind (msg raw) (pop-sent-json)
+        (declare (ignore raw))
+        (check (equalp #(1 3) (jget msg "selected_indices")))
+        (check (plusp (length (jget msg "request_id")))))
+
+      ;; (d) :custom-text with multiline newlines -> JSON escape & roundtrip
+      (let ((multiline (format nil "line1~%line2~%\"quoted\"\\tail")))
+        (answer-question c 7 19 :custom-text multiline :request-id "req-txt")
+        (multiple-value-bind (msg raw) (pop-sent-json)
+          (check (search "\\n" raw) "newlines must be JSON-escaped")
+          (check-equal multiline (jget msg "custom_text"))
+          (check (null (jget msg "option_index")))
+          (check (null (jget msg "cancel")))))
+
+      ;; (e) :answers batch list mixing plists and hash-tables with multiline text & integer arrays
+      (let ((batch-note (format nil "first line~%second line")))
+        (answer-question
+         c 9 21
+         :answers (list (list :id "q-lang" :question-index 0 :option-index 0)
+                        (list :id "q-feat" :question-index 1 :selected-indices '(0 2))
+                        (jhash "id" "q-notes" "question_index" 2 "custom_text" batch-note))
+         :request-id "req-batch")
+        (multiple-value-bind (msg raw) (pop-sent-json)
+          (check (search "[0,2]" raw))
+          (check (search "first line\\nsecond line" raw))
+          (check-equal "prompt.answer" (jget msg "type"))
+          (check-equal "9" (jget msg "prompt_id"))
+          (check-equal "21" (jget msg "prompt_epoch"))
+          (check (null (jget msg "option_index")))
+          (let ((ans (jget msg "answers")))
+            (check (vectorp ans))
+            (check-equal 3 (length ans))
+            (check-equal "q-lang" (jget (aref ans 0) "id"))
+            (check-equal 0 (jget (aref ans 0) "question_index"))
+            (check-equal 0 (jget (aref ans 0) "option_index"))
+            (check-equal "q-feat" (jget (aref ans 1) "id"))
+            (check-equal 1 (jget (aref ans 1) "question_index"))
+            (check (equalp #(0 2) (jget (aref ans 1) "selected_indices")))
+            (check-equal "q-notes" (jget (aref ans 2) "id"))
+            (check-equal 2 (jget (aref ans 2) "question_index"))
+            (check-equal batch-note (jget (aref ans 2) "custom_text")))))
+
+      ;; (f) Validation errors for missing/invalid answer modes
+      (check-signals error (answer-question c 7 19))
+      (check-signals error (answer-question c 7 19 :custom-text ""))
+      (check-signals error (answer-question c 7 19 :option-index -1))
+      (check-signals error (answer-question c 7 19 :selected-indices #()))
+      (check-signals error (answer-question c 7 19 :selected-indices '(-1)))
+      (check-signals error (answer-question c 7 19 :selected-indices "01"))
+      (check-signals error (answer-question c 7 19 :answers '()))
+      (check-signals error (answer-question c 7 19 :answers (list nil))))
+    (client-disconnect c))
+
+  ;; (g) v1 protocol compatibility preserved
+  (let* ((tr1 (make-mock-transport :auto-open-p t :subprotocol +ws-subprotocol-v1+))
+         (c1 (make-client :transport tr1 :protocol :v1)))
+    (client-connect c1)
+    (client-poll c1 100)
+    (answer-question c1 5 2 :option-index 1 :text "yes")
+    (let ((msg (json-parse (cdr (mock-transport-pop-sent tr1)))))
+      (check-equal "question.answer" (jget msg "type"))
+      (check-equal 5 (jget msg "prompt_id"))
+      (check-equal 2 (jget msg "prompt_epoch"))
+      (check-equal 1 (jget msg "option_index"))
+      (check-equal "yes" (jget msg "text")))
+    (client-disconnect c1)))
+
 (defun run-all-tests ()
   (setf *pass-count* 0 *fail-count* 0)
   (format t "~&=== cl-side2 Pure-CL Test Suite ===~%")
@@ -1493,6 +1796,8 @@
   (test-v2-reducer-lifecycle-transcript-resync-and-correlation)
   (test-multihost-v2-non-clobbering-and-binary-routing)
   (test-v1-phone-protocol-compatibility)
+  (test-prompt-v2-model-parsing)
+  (test-answer-question-v2-encoding-and-roundtrip)
   (test-reconnect-backoff-and-healthy-reset)
   (test-transcript-window)
   (test-backpressure-and-transcript-epoch-reset)

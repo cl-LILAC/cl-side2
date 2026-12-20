@@ -169,15 +169,67 @@ callback use SESSION-TRANSCRIPT-CHANGES, -REMOVED-UIDS and -RESET-P instead."
             (session-id s) (session-harness s) (session-peer-id s)
             (session-lifecycle s) (session-state s))))
 
+(defclass side2-prompt-option ()
+  ((label         :initarg :label         :initform ""  :accessor prompt-option-label
+                  :documentation "Primary display label for this prompt option.")
+   (description   :initarg :description   :initform ""  :accessor prompt-option-description
+                  :documentation "Optional explanatory description for this option.")
+   (recommended-p :initarg :recommended-p :initform nil :accessor prompt-option-recommended-p
+                  :documentation "Non-NIL when this option is marked as recommended."))
+  (:documentation "A single selectable option within a SIDE2 Prompt V2 question."))
+
+(defmethod print-object ((opt side2-prompt-option) stream)
+  (print-unreadable-object (opt stream :type t)
+    (format stream "~S~@[ (recommended)~]"
+            (prompt-option-label opt)
+            (prompt-option-recommended-p opt))))
+
+(defclass side2-prompt-question ()
+  ((id                 :initarg :id                 :initform ""  :accessor prompt-question-id
+                       :documentation "Stable question identifier within a batched prompt.")
+   (header             :initarg :header             :initform ""  :accessor prompt-question-header
+                       :documentation "Short section/tab header for this question.")
+   (text               :initarg :text               :initform ""  :accessor prompt-question-text
+                       :documentation "Full prompt question text.")
+   (options            :initarg :options            :initform nil :accessor prompt-question-options
+                       :documentation "List of SIDE2-PROMPT-OPTION instances for this question.")
+   (multi-select-p     :initarg :multi-select-p     :initform nil :accessor prompt-question-multi-select-p
+                       :documentation "Non-NIL when multiple options may be selected.")
+   (allow-custom-p     :initarg :allow-custom-p     :initform t   :accessor prompt-question-allow-custom-p
+                       :documentation "Non-NIL when free-form custom text replies are allowed.")
+   (custom-placeholder :initarg :custom-placeholder :initform ""  :accessor prompt-question-custom-placeholder
+                       :documentation "Optional placeholder string for the custom text input."))
+  (:documentation "One question item inside a SIDE2 prompt (single or batched Prompt V2)."))
+
+(defmethod print-object ((pq side2-prompt-question) stream)
+  (print-unreadable-object (pq stream :type t)
+    (format stream "~@[~A ~]~S (~D options)"
+            (and (> (length (prompt-question-id pq)) 0) (prompt-question-id pq))
+            (prompt-question-text pq)
+            (length (prompt-question-options pq)))))
+
 (defclass side2-question ()
-  ((peer-id      :initarg :peer-id      :initform ""        :accessor question-peer-id)
-   (daemon-id    :initarg :daemon-id    :initform 0         :accessor question-daemon-id)
-   (prompt-id    :initarg :prompt-id    :initform 0         :accessor question-prompt-id)
-   (prompt-epoch :initarg :prompt-epoch :initform 0         :accessor question-prompt-epoch)
-   (session-id   :initarg :session-id   :initform 0         :accessor question-session-id)
-   (text         :initarg :text         :initform ""        :accessor question-text)
-   (options      :initarg :options      :initform nil       :accessor question-options)
-   (status       :initarg :status       :initform "pending" :accessor question-status)))
+  ((peer-id            :initarg :peer-id            :initform ""        :accessor question-peer-id)
+   (daemon-id          :initarg :daemon-id          :initform 0         :accessor question-daemon-id)
+   (prompt-id          :initarg :prompt-id          :initform 0         :accessor question-prompt-id)
+   (prompt-epoch       :initarg :prompt-epoch       :initform 0         :accessor question-prompt-epoch)
+   (session-id         :initarg :session-id         :initform 0         :accessor question-session-id)
+   (text               :initarg :text               :initform ""        :accessor question-text)
+   (options            :initarg :options            :initform nil       :accessor question-options)
+   (status             :initarg :status             :initform "pending" :accessor question-status)
+   (schema-version     :initarg :schema-version     :initform 1         :accessor question-schema-version
+                       :documentation "Prompt wire schema version (1 for legacy, 2 for Prompt V2).")
+   (title              :initarg :title              :initform ""        :accessor question-title
+                       :documentation "Optional title for the prompt.")
+   (multi-select-p     :initarg :multi-select-p     :initform nil       :accessor question-multi-select-p
+                       :documentation "Non-NIL when multiple options may be selected.")
+   (allow-custom-p     :initarg :allow-custom-p     :initform nil       :accessor question-allow-custom-p
+                       :documentation "Non-NIL when free-form custom text replies are accepted.")
+   (custom-placeholder :initarg :custom-placeholder :initform ""        :accessor question-custom-placeholder
+                       :documentation "Optional placeholder string for custom text input.")
+   (questions          :initarg :questions :initarg :items :initform nil :accessor question-items
+                       :documentation "Ordered list of SIDE2-PROMPT-QUESTION items in this prompt."))
+  (:documentation "An outstanding user prompt/question from a SIDE2 session."))
 
 (defmethod print-object ((q side2-question) stream)
   (print-unreadable-object (q stream :type t)

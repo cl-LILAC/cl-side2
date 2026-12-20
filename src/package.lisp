@@ -198,6 +198,20 @@
    #:session-transcript-reset-p
    #:session-display-name
 
+   #:side2-prompt-option
+   #:prompt-option-label
+   #:prompt-option-description
+   #:prompt-option-recommended-p
+
+   #:side2-prompt-question
+   #:prompt-question-id
+   #:prompt-question-header
+   #:prompt-question-text
+   #:prompt-question-options
+   #:prompt-question-multi-select-p
+   #:prompt-question-allow-custom-p
+   #:prompt-question-custom-placeholder
+
    #:side2-question
    #:question-peer-id
    #:question-daemon-id
@@ -207,6 +221,12 @@
    #:question-text
    #:question-options
    #:question-status
+   #:question-schema-version
+   #:question-title
+   #:question-multi-select-p
+   #:question-allow-custom-p
+   #:question-custom-placeholder
+   #:question-items
 
    #:side2-chat-entry
    #:chat-entry-uid

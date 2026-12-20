@@ -398,6 +398,88 @@
        (setf (gethash k (fleet-sessions fleet)) s)))
     s))
 
+(defun %jget-bool (obj key default)
+  "Look up boolean KEY in JSON hash-table OBJ, returning DEFAULT when absent or :NULL."
+  (if (hash-table-p obj)
+      (multiple-value-bind (val found) (gethash key obj)
+        (if (and found (not (eq val :null)))
+            (jtruthy val)
+            default))
+      default))
+
+(defun %jget-present-p (obj key)
+  "Return T when KEY is present in JSON hash-table OBJ with a non-:NULL value."
+  (when (hash-table-p obj)
+    (multiple-value-bind (val found) (gethash key obj)
+      (and found (not (eq val :null))))))
+
+(defun %parse-prompt-option (item)
+  "Parse one prompt option (either a hash-table object or a plain label string)."
+  (cond
+    ((hash-table-p item)
+     (let ((lbl (or (let ((v (jget item "label"))) (and (stringp v) v))
+                    (let ((v (jget item "text"))) (and (stringp v) v))
+                    ""))
+           (desc (let ((v (jget item "description"))) (if (stringp v) v "")))
+           (rec (%jget-bool item "recommended" nil)))
+       (make-instance 'side2-prompt-option
+                      :label lbl
+                      :description desc
+                      :recommended-p rec)))
+    ((stringp item)
+     (make-instance 'side2-prompt-option :label item))
+    (t
+     (make-instance 'side2-prompt-option :label (princ-to-string item)))))
+
+(defun %parse-prompt-options (opts-raw)
+  "Parse a JSON vector/list of prompt options into a list of SIDE2-PROMPT-OPTION."
+  (cond
+    ((and (vectorp opts-raw) (not (stringp opts-raw)))
+     (loop for opt across opts-raw
+           unless (or (null opt) (eq opt :null))
+             collect (%parse-prompt-option opt)))
+    ((listp opts-raw)
+     (loop for opt in opts-raw
+           unless (or (null opt) (eq opt :null))
+             collect (%parse-prompt-option opt)))
+    (t nil)))
+
+(defun %parse-prompt-question (qobj &key (default-allow-custom t))
+  "Parse one Prompt V2 question object hash-table into a SIDE2-PROMPT-QUESTION."
+  (let* ((raw-id (jget qobj "id"))
+         (qid (cond
+                ((stringp raw-id) raw-id)
+                ((integerp raw-id) (format nil "~D" raw-id))
+                (t "")))
+         (hdr (let ((v (jget qobj "header"))) (if (stringp v) v "")))
+         (txt (let ((v (or (jget qobj "question") (jget qobj "text"))))
+                (if (stringp v) v "")))
+         (opts (%parse-prompt-options (jget qobj "options")))
+         (multi (%jget-bool qobj "multi_select" nil))
+         (allow-custom (%jget-bool qobj "allow_custom" default-allow-custom))
+         (placeholder (let ((v (jget qobj "custom_placeholder"))) (if (stringp v) v ""))))
+    (make-instance 'side2-prompt-question
+                   :id qid
+                   :header hdr
+                   :text txt
+                   :options opts
+                   :multi-select-p multi
+                   :allow-custom-p allow-custom
+                   :custom-placeholder placeholder)))
+
+(defun %extract-option-labels (opts-raw)
+  "Extract flat list of option label strings from a JSON options array."
+  (when (and (vectorp opts-raw) (not (stringp opts-raw)))
+    (loop for opt across opts-raw
+          unless (or (null opt) (eq opt :null))
+            collect (cond
+                      ((stringp opt) opt)
+                      ((hash-table-p opt)
+                       (or (let ((v (jget opt "label"))) (and (stringp v) v))
+                           (let ((v (jget opt "text"))) (and (stringp v) v))
+                           ""))
+                      (t (princ-to-string opt))))))
+
 (defun %upsert-question (fleet obj default-peer &optional default-daemon-id)
   (let* ((pid (or (%non-empty-string (jget obj "peer_id"))
                   (%non-empty-string (jget obj "host"))
@@ -406,17 +488,69 @@
          (qep (%jget-u64 obj "prompt_epoch" 0))
          (did (%jget-u64 obj "daemon_id" (or default-daemon-id 0)))
          (sid (%jget-u64 obj "session_id" 0))
-         (opts-vec (jget obj "options"))
-         (opts (if (vectorp opts-vec) (coerce opts-vec 'list) nil))
+         (raw-sv (jget obj "schema_version"))
+         (schema-version (cond
+                           ((and (integerp raw-sv) (>= raw-sv 1)) raw-sv)
+                           ((and (stringp raw-sv) (plusp (length raw-sv)))
+                            (or (ignore-errors (parse-u64-id raw-sv)) 1))
+                           (t 1)))
+         (default-allow-custom (>= schema-version 2))
+         (title (let ((v (jget obj "title"))) (if (stringp v) v "")))
+         (top-text (let ((v (or (jget obj "question") (jget obj "text"))))
+                     (if (stringp v) v "")))
+         (top-opts-raw (jget obj "options"))
+         (top-opts-labels (%extract-option-labels top-opts-raw))
+         (qs-raw (jget obj "questions"))
+         (has-qs (and (vectorp qs-raw) (not (stringp qs-raw)) (plusp (length qs-raw))))
+         (items (if has-qs
+                    (loop for item across qs-raw
+                          when (hash-table-p item)
+                            collect (%parse-prompt-question item
+                                                            :default-allow-custom default-allow-custom))
+                    nil))
+         (top-multi (if (%jget-present-p obj "multi_select")
+                        (%jget-bool obj "multi_select" nil)
+                        (if items (prompt-question-multi-select-p (first items)) nil)))
+         (top-allow-custom (if (%jget-present-p obj "allow_custom")
+                               (%jget-bool obj "allow_custom" default-allow-custom)
+                               (if items
+                                   (prompt-question-allow-custom-p (first items))
+                                   default-allow-custom)))
+         (top-placeholder (if (stringp (jget obj "custom_placeholder"))
+                              (jget obj "custom_placeholder")
+                              (if items (prompt-question-custom-placeholder (first items)) "")))
+         (final-items (if items
+                          items
+                          (list (make-instance 'side2-prompt-question
+                                               :id ""
+                                               :header ""
+                                               :text top-text
+                                               :options (%parse-prompt-options top-opts-raw)
+                                               :multi-select-p top-multi
+                                               :allow-custom-p top-allow-custom
+                                               :custom-placeholder top-placeholder))))
+         (q-text (if (plusp (length top-text))
+                     top-text
+                     (prompt-question-text (first final-items))))
+         (q-options (if top-opts-labels
+                        top-opts-labels
+                        (mapcar #'prompt-option-label
+                                (prompt-question-options (first final-items)))))
          (q (make-instance 'side2-question
                            :peer-id pid
                            :daemon-id did
                            :prompt-id qid
                            :prompt-epoch qep
                            :session-id sid
-                           :text (or (jget obj "question") (jget obj "text") "")
-                           :options opts
-                           :status (or (jget obj "status") "pending"))))
+                           :text q-text
+                           :options q-options
+                           :status (or (jget obj "status") "pending")
+                           :schema-version schema-version
+                           :title title
+                           :multi-select-p top-multi
+                           :allow-custom-p top-allow-custom
+                           :custom-placeholder top-placeholder
+                           :questions final-items)))
     (setf (gethash (%question-key pid qid qep) (fleet-questions fleet)) q)
     q))
 
@@ -1557,23 +1691,121 @@ plus MODS into (VALUES ghostty-key-int utf8-string) matching side2d Ghostty VT e
   (client-send-request client (if (eq (client-protocol client) :v2) "prompt.list" "inbox.list")
                        nil :peer-id peer-id :on-success on-success :on-error on-error))
 
-(defun answer-question (client prompt-id prompt-epoch &key option-index text cancel request-id peer-id on-success on-error)
-  "Submit an option or cancellation. Reuse REQUEST-ID when retrying the same answer."
+(defun %encode-selected-indices (indices)
+  "Validate and encode INDICES (a list or vector of non-negative integers) as a Lisp vector, or NIL."
+  (when indices
+    (unless (and (or (listp indices) (vectorp indices))
+                 (not (stringp indices)))
+      (error "selected-indices must be a list or vector of non-negative integers, got ~S" indices))
+    (let ((vec (coerce indices 'vector)))
+      (dotimes (i (length vec))
+        (let ((el (aref vec i)))
+          (unless (typep el '(integer 0 *))
+            (error "selected-indices element must be a non-negative integer, got ~S" el))))
+      vec)))
+
+(defun %encode-prompt-answer-item (item)
+  "Encode one Prompt V2 batch answer item (plist or hash-table) into a JSON-ready hash-table."
+  (let ((ht (make-hash-table :test #'equal)))
+    (flet ((item-get (str-key kw-key)
+             (cond
+               ((hash-table-p item)
+                (multiple-value-bind (v found) (gethash str-key item)
+                  (if found
+                      (values v t)
+                      (gethash kw-key item))))
+               ((and (consp item) (evenp (length item)))
+                (let ((v (getf item kw-key :%missing)))
+                  (if (eq v :%missing)
+                      (values nil nil)
+                      (values v t))))
+               (t
+                (error "Prompt answer item must be a non-empty plist or hash-table, got ~S" item)))))
+      (multiple-value-bind (id found) (item-get "id" :id)
+        (when (and found (not (null id)) (not (eq id :null)))
+          (cond
+            ((stringp id) (setf (gethash "id" ht) id))
+            ((integerp id) (setf (gethash "id" ht) (format nil "~D" id)))
+            (t (error "Prompt answer :id must be a string or integer, got ~S" id)))))
+      (multiple-value-bind (qidx found) (item-get "question_index" :question-index)
+        (when (and found (not (null qidx)) (not (eq qidx :null)))
+          (unless (typep qidx '(integer 0 *))
+            (error "Prompt answer :question-index must be a non-negative integer, got ~S" qidx))
+          (setf (gethash "question_index" ht) qidx)))
+      (multiple-value-bind (oidx found) (item-get "option_index" :option-index)
+        (when (and found (not (null oidx)) (not (eq oidx :null)))
+          (unless (typep oidx '(integer 0 *))
+            (error "Prompt answer :option-index must be a non-negative integer, got ~S" oidx))
+          (setf (gethash "option_index" ht) oidx)))
+      (multiple-value-bind (sels found) (item-get "selected_indices" :selected-indices)
+        (when (and found (not (null sels)) (not (eq sels :null)))
+          (let ((vec (%encode-selected-indices sels)))
+            (when vec
+              (setf (gethash "selected_indices" ht) vec)))))
+      (multiple-value-bind (ctext found) (item-get "custom_text" :custom-text)
+        (when (and found (not (null ctext)) (not (eq ctext :null)))
+          (unless (stringp ctext)
+            (error "Prompt answer :custom-text must be a string, got ~S" ctext))
+          (setf (gethash "custom_text" ht) ctext)))
+      (when (zerop (hash-table-count ht))
+        (error "Prompt answer item must specify at least one answer field, got ~S" item))
+      ht)))
+
+(defun answer-question (client prompt-id prompt-epoch
+                        &key option-index selected-indices custom-text answers text cancel
+                          request-id peer-id on-success on-error)
+  "Submit an answer or cancellation for a pending prompt.
+Supports legacy v1 options/text/cancel as well as Prompt V2 single-select
+(:OPTION-INDEX), multi-select (:SELECTED-INDICES), multiline free-form text
+(:CUSTOM-TEXT), batched multi-question (:ANSWERS), and cancellation (:CANCEL).
+Reuse REQUEST-ID when retrying the same answer."
   (let ((v2 (eq (client-protocol client) :v2)))
-    (when v2
-      (unless (or cancel (typep option-index '(integer 0 *)))
-        (error "A v2 prompt requires an option index or cancellation."))
-      (unless (%non-empty-string request-id)
-        (setf request-id (format nil "cl-~36R-~36R-~36R" (get-universal-time)
-                                 (client-next-req-id client) (random (ash 1 64))))))
-    (client-send-request client (if v2 "prompt.answer" "question.answer")
-                         (list "prompt_id" (%encode-wire-id client prompt-id)
-                               "prompt_epoch" (%encode-wire-id client prompt-epoch)
-                               "option_index" (if (and cancel v2) -1 option-index)
-                               "text" (unless v2 text)
-                               "cancel" (and (not v2) cancel :true)
-                               "request_id" request-id)
-                         :non-idempotent-p t :peer-id peer-id :on-success on-success :on-error on-error)))
+    (if v2
+        (let* ((sel-vec (%encode-selected-indices selected-indices))
+               (ans-vec (when answers
+                          (unless (and (or (listp answers) (vectorp answers))
+                                       (not (stringp answers)))
+                            (error "answers must be a list or vector of answer items, got ~S" answers))
+                          (map 'vector #'%encode-prompt-answer-item answers)))
+               (has-option (when option-index
+                             (unless (typep option-index '(integer 0 *))
+                               (error "option-index must be a non-negative integer, got ~S" option-index))
+                             t))
+               (has-selected (and sel-vec (plusp (length sel-vec))))
+               (has-custom (when custom-text
+                             (unless (stringp custom-text)
+                               (error "custom-text must be a string, got ~S" custom-text))
+                             (plusp (length custom-text))))
+               (has-answers (and ans-vec (plusp (length ans-vec))))
+               (has-v2-answer (or has-selected has-custom has-answers)))
+          (unless (or cancel has-option has-selected has-custom has-answers)
+            (error "A v2 prompt requires :option-index, :selected-indices, non-empty :custom-text, :answers, or :cancel."))
+          (unless (%non-empty-string request-id)
+            (setf request-id (format nil "cl-~36R-~36R-~36R" (get-universal-time)
+                                     (client-next-req-id client) (random (ash 1 64)))))
+          (client-send-request client "prompt.answer"
+                               (list "prompt_id" (%encode-wire-id client prompt-id)
+                                     "prompt_epoch" (%encode-wire-id client prompt-epoch)
+                                     "cancel" (when cancel :true)
+                                     "option_index" (cond
+                                                      (has-option option-index)
+                                                      ((and cancel (not has-v2-answer)) -1)
+                                                      (t nil))
+                                     "selected_indices" (when has-selected sel-vec)
+                                     "custom_text" (when (stringp custom-text) custom-text)
+                                     "answers" (when has-answers ans-vec)
+                                     "request_id" request-id)
+                               :non-idempotent-p t
+                               :peer-id peer-id :on-success on-success :on-error on-error))
+        (client-send-request client "question.answer"
+                             (list "prompt_id" (%encode-wire-id client prompt-id)
+                                   "prompt_epoch" (%encode-wire-id client prompt-epoch)
+                                   "option_index" option-index
+                                   "text" (or text custom-text)
+                                   "cancel" (when cancel :true)
+                                   "request_id" request-id)
+                             :non-idempotent-p t
+                             :peer-id peer-id :on-success on-success :on-error on-error))))
 
 (defun send-resume (client &key epoch cursor peer-id on-success on-error)
   (let* ((fleet (client-fleet client))
