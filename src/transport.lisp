@@ -121,6 +121,7 @@ into a list of WS-ENDPOINT structs."
                          :accessor %tr-rx-scratch)
    ;; Bounded send queue: list of (octets . offset)
    (tx-queue             :initarg :tx-queue             :initform nil :accessor %tr-tx-queue)
+   (tx-tail              :initform nil :accessor %tr-tx-tail)
    (tx-queued-bytes      :initarg :tx-queued-bytes      :initform 0   :accessor %tr-tx-queued-bytes)
    (max-send-queue-bytes :initarg :max-send-queue-bytes :initform *default-max-send-queue-bytes* :accessor %tr-max-send-queue-bytes)
    ;; Keepalive Ping/Pong timers (monotonic ms)
@@ -164,6 +165,7 @@ into a list of WS-ENDPOINT structs."
         (%tr-negotiated-protocol tr) nil
         (%tr-handshake-deadline tr) nil
         (%tr-tx-queue tr) nil
+        (%tr-tx-tail tr) nil
         (%tr-tx-queued-bytes tr) 0
         (%tr-ping-sent-ms tr) nil)
   (setf (fill-pointer (%tr-handshake-buf tr)) 0)
@@ -181,7 +183,12 @@ into a list of WS-ENDPOINT structs."
              :reason (format nil "send queue full (~D + ~D > ~D bytes)"
                              (%tr-tx-queued-bytes tr) len (%tr-max-send-queue-bytes tr))))
     (incf (%tr-tx-queued-bytes tr) len)
-    (setf (%tr-tx-queue tr) (nconc (%tr-tx-queue tr) (list (cons octets 0))))
+    (let ((item (list (cons octets 0))))
+      (if (%tr-tx-queue tr)
+          ;; A preloaded :TX-QUEUE or a live class upgrade can lack a tail.
+          (setf (cdr (or (%tr-tx-tail tr) (last (%tr-tx-queue tr)))) item)
+          (setf (%tr-tx-queue tr) item))
+      (setf (%tr-tx-tail tr) item))
     t))
 
 (defun %tr-flush-tx (tr)
@@ -197,7 +204,9 @@ into a list of WS-ENDPOINT structs."
         ((and (integerp res) (> res 0))
          (decf (%tr-tx-queued-bytes tr) res)
          (if (>= (+ off res) len)
-             (pop (%tr-tx-queue tr))
+             (progn
+               (pop (%tr-tx-queue tr))
+               (unless (%tr-tx-queue tr) (setf (%tr-tx-tail tr) nil)))
              (setf (cdr head) (+ off res))))
         (t (return nil)))))
   (null (%tr-tx-queue tr)))

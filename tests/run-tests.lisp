@@ -951,6 +951,33 @@
         (check (session-transcript-truncated-p s))
         (check-equal 1 (length (session-transcript-list s)))))))
 
+(deftest test-stream-send-queue
+  (let* ((received nil)
+         (blocked nil)
+         (tr (make-instance 'cl-side2::ws-stream-transport
+                            :max-send-queue-bytes 3
+                            :write-fn (lambda (bytes start end)
+                                        (declare (ignore end))
+                                        (if blocked :again
+                                            (progn (push (aref bytes start) received) 1))))))
+    (flet ((enqueue (bytes) (cl-side2::%tr-enqueue-bytes tr bytes)))
+      (enqueue #(1 2))
+      (enqueue #(3))
+      (check-signals side2-backpressure-error (enqueue #(4)))
+      (setf blocked t)
+      (check (not (cl-side2::%tr-flush-tx tr)))
+      (setf blocked nil)
+      (check (cl-side2::%tr-flush-tx tr))
+      (check (null (cl-side2::%tr-tx-tail tr)))
+      (enqueue #(4))
+      (check (cl-side2::%tr-flush-tx tr))
+      (check-equal '(1 2 3 4) (reverse received))
+      (enqueue #(5))
+      (cl-side2::%tr-reset-io-state tr)
+      (check (null (cl-side2::%tr-tx-tail tr)))
+      (check (null (cl-side2::%tr-tx-queue tr)))
+      (check (zerop (cl-side2::%tr-tx-queued-bytes tr))))))
+
 (deftest test-backpressure-and-transcript-epoch-reset
   ;; Bounded send queue raises side2-backpressure-error
   (let* ((tr (make-mock-transport :max-send-bytes 32))
@@ -1800,6 +1827,7 @@
   (test-answer-question-v2-encoding-and-roundtrip)
   (test-reconnect-backoff-and-healthy-reset)
   (test-transcript-window)
+  (test-stream-send-queue)
   (test-backpressure-and-transcript-epoch-reset)
   (test-flat-shells-legacy-split-skip-and-shell-rpcs)
   (test-stream-readiness-and-deadlines)
