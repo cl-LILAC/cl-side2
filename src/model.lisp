@@ -92,6 +92,18 @@
             (chat-entry-uid e) (chat-entry-display-pos e) (chat-entry-rev e)
             (chat-entry-role e) (chat-entry-status e))))
 
+(defgeneric session-created-at-ms (session)
+  (:documentation "Return the Unix epoch creation timestamp in milliseconds for SESSION, or NIL if unknown."))
+
+(defgeneric (setf session-created-at-ms) (value session)
+  (:documentation "Set the Unix epoch creation timestamp in milliseconds for SESSION (or NIL if unknown)."))
+
+(defgeneric session-last-activity-ms (session)
+  (:documentation "Return the Unix epoch timestamp in milliseconds of the last recorded activity for SESSION, or NIL if unknown."))
+
+(defgeneric (setf session-last-activity-ms) (value session)
+  (:documentation "Set the Unix epoch timestamp in milliseconds of the last recorded activity for SESSION (or NIL if unknown)."))
+
 (defclass side2-session ()
   ((peer-id           :initarg :peer-id           :initform ""      :accessor session-peer-id)
    (daemon-id         :initarg :daemon-id         :initform 0       :accessor session-daemon-id)
@@ -112,6 +124,10 @@
    (term-signal       :initarg :term-signal       :initform 0       :accessor session-term-signal)
    (attention         :initarg :attention         :initform nil     :accessor session-attention)
    (unread            :initarg :unread            :initform nil     :accessor session-unread)
+   (created-at-ms     :initarg :created-at-ms     :initform nil     :accessor session-created-at-ms
+                      :documentation "Unix epoch creation timestamp in milliseconds, or NIL when unknown.")
+   (last-activity-ms  :initarg :last-activity-ms  :initform nil     :accessor session-last-activity-ms
+                      :documentation "Unix epoch timestamp in milliseconds of the last activity, or NIL when unknown.")
    (cols              :initarg :cols              :initform 80      :accessor session-cols)
    (rows              :initarg :rows              :initform 24      :accessor session-rows)
    (generation        :initarg :generation        :initform 0       :accessor session-generation)

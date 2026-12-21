@@ -1804,6 +1804,189 @@
       (check-equal "yes" (jget msg "text")))
     (client-disconnect c1)))
 
+;;; ============================================================================
+;;; Session Activity Timestamps (created_at_ms & last_activity_ms)
+;;; ============================================================================
+
+(deftest test-session-activity-timestamps
+  ;; Exported accessors carry real function docstrings and default to NIL
+  (check (stringp (documentation 'session-created-at-ms 'function)))
+  (check (plusp (length (documentation 'session-created-at-ms 'function))))
+  (check (stringp (documentation 'session-last-activity-ms 'function)))
+  (check (plusp (length (documentation 'session-last-activity-ms 'function))))
+  (let ((fresh (make-instance 'side2-session :session-id 1)))
+    (check (null (session-created-at-ms fresh)))
+    (check (null (session-last-activity-ms fresh))))
+
+  ;; Welcome snapshot with both populated timestamps and an older peer omitting them
+  (let* ((tr (make-mock-transport :auto-open-p t :subprotocol +ws-subprotocol-v2+))
+         (c (make-client :transport tr :protocol :v2))
+         (fleet (client-fleet c)))
+    (client-connect c)
+    (client-poll c 100)
+    (client-handle-text-message
+     c
+     (json-stringify
+      (jhash "type" "welcome"
+             "protocol" "side2.v2"
+             "peer_id" "workstation"
+             "daemon_id" "1"
+             "epoch" "10"
+             "cursor" "5"
+             "terminals"
+             (vector
+              (jhash "session_id" "101" "cols" 80 "rows" 24 "alive" :true
+                     "created_at_ms" 1700000001000
+                     "last_activity_ms" 1700000002500)
+              (jhash "session_id" "102" "peer_id" "legacy-peer"
+                     "cols" 80 "rows" 24 "alive" :true)))))
+    (let ((s101 (fleet-find-session fleet 101 :peer-id "workstation"))
+          (s102 (fleet-find-session fleet 102 :peer-id "legacy-peer")))
+      (check s101)
+      (check-equal 1700000001000 (session-created-at-ms s101))
+      (check-equal 1700000002500 (session-last-activity-ms s101))
+      ;; Older peer omitting timestamp fields leaves them NIL
+      (check s102)
+      (check (null (session-created-at-ms s102)))
+      (check (null (session-last-activity-ms s102))))
+
+    ;; terminal.status delta advances last_activity_ms without changing created_at_ms
+    (client-handle-text-message
+     c
+     (json-stringify
+      (jhash "type" "event" "event" "terminal.status"
+             "epoch" "10" "cursor" "6" "host" "workstation"
+             "payload" (jhash "session_id" "101"
+                              "agent_state" "working"
+                              "created_at_ms" 1700000001000
+                              "last_activity_ms" 1700000009000))))
+    (let ((s101 (fleet-find-session fleet 101 :peer-id "workstation")))
+      (check-equal 1700000001000 (session-created-at-ms s101))
+      (check-equal 1700000009000 (session-last-activity-ms s101)))
+
+    ;; Partial terminal.status omitting timestamps preserves existing non-NIL values
+    (client-handle-text-message
+     c
+     (json-stringify
+      (jhash "type" "event" "event" "terminal.status"
+             "epoch" "10" "cursor" "7" "host" "workstation"
+             "payload" (jhash "session_id" "101" "unread" :true))))
+    (let ((s101 (fleet-find-session fleet 101 :peer-id "workstation")))
+      (check (session-unread s101))
+      (check-equal 1700000001000 (session-created-at-ms s101))
+      (check-equal 1700000009000 (session-last-activity-ms s101)))
+
+    ;; Out-of-order / stale or invalid (:null, 0, negative) timestamps never regress or clobber
+    (client-handle-text-message
+     c
+     (json-stringify
+      (jhash "type" "event" "event" "terminal.status"
+             "epoch" "10" "cursor" "8" "host" "workstation"
+             "payload" (jhash "session_id" "101"
+                              "created_at_ms" :null
+                              "last_activity_ms" 1700000003000))))
+    (client-handle-text-message
+     c
+     (json-stringify
+      (jhash "type" "event" "event" "terminal.status"
+             "epoch" "10" "cursor" "9" "host" "workstation"
+             "payload" (jhash "session_id" "101"
+                              "created_at_ms" 0
+                              "last_activity_ms" -5))))
+    (let ((s101 (fleet-find-session fleet 101 :peer-id "workstation")))
+      (check-equal 1700000001000 (session-created-at-ms s101))
+      (check-equal 1700000009000 (session-last-activity-ms s101)))
+
+    ;; terminal.created initializes timestamps (including string-encoded epoch ms)
+    (client-handle-text-message
+     c
+     (json-stringify
+      (jhash "type" "event" "event" "terminal.created"
+             "epoch" "10" "cursor" "10" "host" "workstation"
+             "payload" (jhash "session_id" "103"
+                              "created_at_ms" "1700000010000"
+                              "last_activity_ms" "1700000010000"))))
+    (let ((s103 (fleet-find-session fleet 103 :peer-id "workstation")))
+      (check s103)
+      (check-equal 1700000010000 (session-created-at-ms s103))
+      (check-equal 1700000010000 (session-last-activity-ms s103)))
+
+    ;; terminal.list response updates timestamps and preserves NIL for older peers
+    (let ((req-id (list-terminals c :peer-id "workstation")))
+      (mock-transport-pop-sent tr)
+      (client-handle-text-message
+       c
+       (json-stringify
+        (jhash "type" "response" "id" req-id "ok" :true
+               "payload"
+               (jhash "host" "workstation"
+                      "terminals"
+                      (vector
+                       (jhash "session_id" "101" "alive" :true
+                              "created_at_ms" 1700000001000
+                              "last_activity_ms" 1700000015000)
+                       (jhash "session_id" "103" "alive" :true)
+                       (jhash "session_id" "104" "alive" :true)))))))
+    (let ((s101 (fleet-find-session fleet 101 :peer-id "workstation"))
+          (s103 (fleet-find-session fleet 103 :peer-id "workstation"))
+          (s104 (fleet-find-session fleet 104 :peer-id "workstation")))
+      (check-equal 1700000015000 (session-last-activity-ms s101))
+      ;; s103 omitted timestamps in partial/older list -> preserves previous values
+      (check-equal 1700000010000 (session-created-at-ms s103))
+      (check-equal 1700000010000 (session-last-activity-ms s103))
+      ;; New session s104 without timestamps stays NIL
+      (check (null (session-created-at-ms s104)))
+      (check (null (session-last-activity-ms s104))))
+
+    ;; terminal.exited and terminal.removed carry last_activity_ms onto session & tombstone
+    (client-handle-text-message
+     c
+     (json-stringify
+      (jhash "type" "event" "event" "terminal.exited"
+             "epoch" "10" "cursor" "11" "host" "workstation"
+             "payload" (jhash "session_id" "101" "exit_status" 0
+                              "created_at_ms" 1700000001000
+                              "last_activity_ms" 1700000020000))))
+    (let ((s101 (fleet-find-session fleet 101 :peer-id "workstation")))
+      (check-equal :exited (session-lifecycle s101))
+      (check-equal 1700000020000 (session-last-activity-ms s101)))
+    (client-handle-text-message
+     c
+     (json-stringify
+      (jhash "type" "event" "event" "terminal.removed"
+             "epoch" "10" "cursor" "12" "host" "workstation"
+             "payload" (jhash "session_id" "101" "exit_status" 0
+                              "created_at_ms" 1700000001000
+                              "last_activity_ms" 1700000025000))))
+    (let ((tomb (fleet-find-session fleet 101 :peer-id "workstation" :include-removed t)))
+      (check tomb)
+      (check-equal :removed (session-lifecycle tomb))
+      (check-equal 1700000001000 (session-created-at-ms tomb))
+      (check-equal 1700000025000 (session-last-activity-ms tomb)))
+
+    ;; resume replay applies timestamped delta events
+    (let ((rid (send-resume c)))
+      (mock-transport-pop-sent tr)
+      (client-handle-text-message
+       c
+       (json-stringify
+        (jhash "type" "response" "id" rid "ok" :true
+               "payload"
+               (jhash "resync_required" :false
+                      "epoch" "10"
+                      "cursor" "13"
+                      "events"
+                      (vector
+                       (jhash "type" "event" "event" "terminal.status"
+                              "epoch" "10" "cursor" "13" "host" "workstation"
+                              "payload" (jhash "session_id" "103"
+                                               "created_at_ms" 1700000010000
+                                               "last_activity_ms" 1700000030000))))))))
+    (let ((s103 (fleet-find-session fleet 103 :peer-id "workstation")))
+      (check-equal 1700000010000 (session-created-at-ms s103))
+      (check-equal 1700000030000 (session-last-activity-ms s103)))
+    (client-disconnect c)))
+
 (defun run-all-tests ()
   (setf *pass-count* 0 *fail-count* 0)
   (format t "~&=== cl-side2 Pure-CL Test Suite ===~%")
@@ -1825,6 +2008,7 @@
   (test-v1-phone-protocol-compatibility)
   (test-prompt-v2-model-parsing)
   (test-answer-question-v2-encoding-and-roundtrip)
+  (test-session-activity-timestamps)
   (test-reconnect-backoff-and-healthy-reset)
   (test-transcript-window)
   (test-stream-send-queue)
