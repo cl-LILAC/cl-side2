@@ -57,7 +57,13 @@ jobs:
                   git("checkout", "--detach", "FETCH_HEAD")
               git("log", "-1", f"--format={repo} %H")
           PYTHON
-      - name: Build side2d
-        run: make -C side2d daemon JOBS=2
+      - name: Build side2d and run the native Rust tests
+        shell: bash
+        run: |
+          if [[ -f side2d/rust/Cargo.toml ]]; then
+            make -C side2d test JOBS=2
+          else
+            make -C side2d daemon JOBS=2
+          fi
       - name: Test the shared client and both UIs against side2d
         run: bash cl-side2/tests/run-stack.sh
