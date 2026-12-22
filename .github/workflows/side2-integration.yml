@@ -26,7 +26,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install build and test dependencies
-        run: pacman -Syu --noconfirm --needed git clang cmake ninja python sbcl freetype2 ttf-dejavu openssl pkgconf curl
+        run: pacman -Syu --noconfirm --needed git clang cmake ninja rust rust-musl python sbcl freetype2 ttf-dejavu openssl pkgconf curl
       - name: Check out the change under test
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
