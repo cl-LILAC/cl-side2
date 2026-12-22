@@ -385,9 +385,12 @@ Absent fields leave existing slot values untouched; last-activity-ms advances mo
                         (jget obj "external_session_id") (jget obj "agent_external_session_id"))))
       ;; A flags-only update carries no identity. Never inherit an ID across
       ;; harness changes, and honor explicit clearing by the daemon.
-      (when (and (stringp h) (> (length h) 0))
-        (unless (equal h (session-harness s)) (setf (session-external-id s) ""))
-        (setf (session-harness s) h))
+      ;; An explicit empty harness means the foreground agent returned to
+      ;; the shell. Omission means the status patch has no identity update.
+      (when (stringp h)
+        (let ((name (if (zerop (length h)) "shell" h)))
+          (unless (equal name (session-harness s)) (setf (session-external-id s) ""))
+          (setf (session-harness s) name)))
       (when external
         (setf (session-external-id s) (if (stringp external) external ""))))
     (when (hash-table-p ag)

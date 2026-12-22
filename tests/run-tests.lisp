@@ -1906,7 +1906,17 @@
                (check-equal "" (session-external-id s))
                (update "agent_harness" "claude" "agent_external_session_id" "chat-c")
                (check-equal "claude" (session-harness s))
-               (check-equal "chat-c" (session-external-id s)))))
+               (check-equal "chat-c" (session-external-id s))
+               (update "harness" "nanocoder" "agent_state" "working")
+               (update "unread" :true)
+               (check-equal "nanocoder" (session-harness s))
+               (check-equal "" (session-external-id s))
+               (update "harness" "" "agent_state" "unknown")
+               (check-equal "shell" (session-harness s))
+               (update "agent" (jhash "harness" "claude" "external_session_id" "new"))
+               (update "agent" (jhash "harness" ""))
+               (check-equal "shell" (session-harness s))
+               (check-equal "" (session-external-id s)))))
       (client-disconnect c))))
 
 (deftest test-session-activity-timestamps
