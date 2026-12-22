@@ -1826,8 +1826,41 @@
     (client-disconnect c1)))
 
 ;;; ============================================================================
-;;; Session Activity Timestamps (created_at_ms & last_activity_ms)
+;;; Session identity and activity timestamps
 ;;; ============================================================================
+
+(deftest test-agent-session-identity
+  (let* ((tr (make-mock-transport :auto-open-p t :subprotocol +ws-subprotocol-v2+))
+         (c (make-client :transport tr :protocol :v2))
+         (fleet (client-fleet c)))
+    (client-connect c)
+    (client-poll c 100)
+    (unwind-protect
+         (progn
+           (client-handle-text-message
+            c (json-stringify
+               (jhash "type" "welcome" "protocol" "side2.v2" "peer_id" "hub"
+                      "daemon_id" "1" "epoch" "10" "cursor" "5"
+                      "terminals" (vector (jhash "session_id" "7" "harness" "codex"
+                                                 "external_session_id" "thread-a")
+                                          (jhash "session_id" "8" "harness" "shell")))))
+           (let ((s (fleet-find-session fleet 7 :peer-id "hub")))
+             (check-equal "thread-a" (session-external-id s))
+             (check-equal "" (session-external-id (fleet-find-session fleet 8 :peer-id "hub")))
+             (flet ((update (&rest attrs)
+                      (cl-side2::%upsert-session fleet (apply #'jhash "session_id" "7" attrs) "hub")))
+               (update "unread" :true)
+               (check-equal "thread-a" (session-external-id s))
+               (update "harness" "claude")
+               (check-equal "" (session-external-id s))
+               (update "agent" (jhash "harness" "agy" "external_session_id" "conversation-b"))
+               (check-equal "conversation-b" (session-external-id s))
+               (update "external_session_id" "")
+               (check-equal "" (session-external-id s))
+               (update "agent_harness" "claude" "agent_external_session_id" "chat-c")
+               (check-equal "claude" (session-harness s))
+               (check-equal "chat-c" (session-external-id s)))))
+      (client-disconnect c))))
 
 (deftest test-session-activity-timestamps
   ;; Exported accessors carry real function docstrings and default to NIL
@@ -2030,6 +2063,7 @@
   (test-v1-phone-protocol-compatibility)
   (test-prompt-v2-model-parsing)
   (test-answer-question-v2-encoding-and-roundtrip)
+  (test-agent-session-identity)
   (test-session-activity-timestamps)
   (test-reconnect-backoff-and-healthy-reset)
   (test-transcript-window)

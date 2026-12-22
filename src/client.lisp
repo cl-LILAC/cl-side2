@@ -380,9 +380,16 @@ Absent fields leave existing slot values untouched; last-activity-ms advances mo
       (when found (setf (session-unread s) (jtruthy v))))
     (%apply-session-timestamps s obj)
     (let ((h (or (and (hash-table-p ag) (jget ag "harness"))
-                 (jget obj "harness"))))
+                 (jget obj "harness") (jget obj "agent_harness")))
+          (external (or (and (hash-table-p ag) (jget ag "external_session_id"))
+                        (jget obj "external_session_id") (jget obj "agent_external_session_id"))))
+      ;; A flags-only update carries no identity. Never inherit an ID across
+      ;; harness changes, and honor explicit clearing by the daemon.
       (when (and (stringp h) (> (length h) 0))
-        (setf (session-harness s) h)))
+        (unless (equal h (session-harness s)) (setf (session-external-id s) ""))
+        (setf (session-harness s) h))
+      (when external
+        (setf (session-external-id s) (if (stringp external) external ""))))
     (when (hash-table-p ag)
       (when (stringp (jget ag "state"))  (setf (session-state s) (jget ag "state")))
       (when (stringp (jget ag "detail")) (setf (session-detail s) (jget ag "detail"))))

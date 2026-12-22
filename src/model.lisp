@@ -104,6 +104,12 @@
 (defgeneric (setf session-last-activity-ms) (value session)
   (:documentation "Set the Unix epoch timestamp in milliseconds of the last recorded activity for SESSION (or NIL if unknown)."))
 
+(defgeneric session-external-id (session)
+  (:documentation "Return the agent's external session ID, or the empty string if unknown. IDs are local to a harness."))
+
+(defgeneric (setf session-external-id) (value session)
+  (:documentation "Record the agent's external session ID on SESSION. An empty string clears it."))
+
 (defclass side2-session ()
   ((peer-id           :initarg :peer-id           :initform ""      :accessor session-peer-id)
    (daemon-id         :initarg :daemon-id         :initform 0       :accessor session-daemon-id)
@@ -115,6 +121,7 @@
    (tab-title         :initarg :tab-title         :initform ""      :accessor session-tab-title)
    (title             :initarg :title             :initform ""      :accessor session-title)
    (harness           :initarg :harness           :initform "shell" :accessor session-harness)
+   (external-id       :initarg :external-id       :initform ""      :accessor session-external-id)
    (state             :initarg :state             :initform "idle"  :accessor session-state)
    (detail            :initarg :detail            :initform ""      :accessor session-detail)
    (question-pending  :initarg :question-pending :initform nil     :accessor session-question-pending)

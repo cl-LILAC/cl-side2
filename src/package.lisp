@@ -171,6 +171,7 @@
    #:session-tab-title
    #:session-title
    #:session-harness
+   #:session-external-id
    #:session-state
    #:session-detail
    #:session-question-pending
