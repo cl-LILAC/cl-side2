@@ -180,6 +180,8 @@
    #:session-term-signal
    #:session-attention
    #:session-unread
+   #:session-created-at-ms
+   #:session-last-activity-ms
    #:session-cols
    #:session-rows
    #:session-generation

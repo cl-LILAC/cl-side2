@@ -159,6 +159,35 @@
         default
         (parse-u64-id v))))
 
+(defun %jget-timestamp-ms (obj key)
+  "Parse optional positive Unix epoch millisecond timestamp KEY from JSON hash-table OBJ.
+Returns (VALUES ms present-p); absent, :NULL, non-positive, or malformed values return (VALUES NIL NIL)."
+  (when (hash-table-p obj)
+    (multiple-value-bind (val found) (gethash key obj)
+      (when (and found (not (null val)) (not (eq val :null)))
+        (let ((parsed (cond
+                        ((integerp val) val)
+                        ((and (stringp val) (plusp (length val))
+                              (every #'digit-char-p val))
+                         (parse-integer val))
+                        (t nil))))
+          (when (and (integerp parsed) (plusp parsed))
+            (return-from %jget-timestamp-ms (values parsed t)))))))
+  (values nil nil))
+
+(defun %apply-session-timestamps (session obj)
+  "Apply optional created_at_ms / last_activity_ms fields from OBJ onto SESSION.
+Absent fields leave existing slot values untouched; last-activity-ms advances monotonically."
+  (multiple-value-bind (ts found) (%jget-timestamp-ms obj "created_at_ms")
+    (when found
+      (setf (session-created-at-ms session) ts)))
+  (multiple-value-bind (ts found) (%jget-timestamp-ms obj "last_activity_ms")
+    (when found
+      (let ((cur (session-last-activity-ms session)))
+        (when (or (null cur) (>= ts cur))
+          (setf (session-last-activity-ms session) ts)))))
+  session)
+
 (defun %non-empty-string (s)
   (and (stringp s) (> (length s) 0) s))
 
@@ -347,6 +376,7 @@
       (when found (setf (session-attention s) (jtruthy v))))
     (multiple-value-bind (v found) (gethash "unread" obj)
       (when found (setf (session-unread s) (jtruthy v))))
+    (%apply-session-timestamps s obj)
     (let ((h (or (and (hash-table-p ag) (jget ag "harness"))
                  (jget obj "harness"))))
       (when (and (stringp h) (> (length h) 0))
@@ -894,6 +924,7 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
                         (jtruthy (jget data "snapshot")))))
          (unless s (return-from %reduce-event-payload nil))
          (apply-json-terminal-frame (session-grid s) data :is-snapshot snap)
+         (%apply-session-timestamps s data)
          (setf (session-cols s) (grid-cols (session-grid s))
                (session-rows s) (grid-rows (session-grid s))
                (session-generation s) (grid-generation (session-grid s)))
@@ -1113,6 +1144,11 @@ sequences may skip cursor values. A competing live update requires a snapshot."
                  (setf (tab-active-session-id tab) (%jget-u64 res "active_session_id" (tab-active-session-id tab))))
                (when (jget res "session_id")
                  (setf (tab-active-session-id tab) (%jget-u64 res "session_id" (tab-active-session-id tab))))))))
+        ((or (string= req-name "terminal.attach") (string= req-name "terminal.create"))
+         (when (and (hash-table-p res) (jget res "session_id"))
+           (let ((s (fleet-find-session fleet (%jget-u64 res "session_id" 0) :peer-id resp-peer)))
+             (when s
+               (%apply-session-timestamps s res)))))
         ((string= req-name "resume")
          (%apply-resume client res (pending-request-context pending))))))
 
