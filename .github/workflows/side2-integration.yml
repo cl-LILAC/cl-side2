@@ -40,7 +40,7 @@ jobs:
         run: |
           python3 - <<'PYTHON'
           import json, os, re, subprocess
-          repos = ("side2d", "cl-side2", "generix", "cadrlet", "glish")
+          repos = ("side2d", "cl-side2", "generix", "cadrlet", "glish", "glisp")
           subject = os.environ["SUBJECT"]
           refs = json.loads(os.environ["COMPANIONS"] or "{}")
           if not isinstance(refs, dict) or set(refs) - (set(repos) - {subject}):

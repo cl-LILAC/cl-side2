@@ -106,7 +106,8 @@ sbcl --noinform --non-interactive --load tests/run-tests.lisp
 The four repositories use the shared GitHub Actions workflow in
 `.github/workflows/side2-integration.yml`. Pull requests and pushes to
 `main` run the changed repository alongside the other repositories' main
-branches. The workflow also fetches Glish for the Cadrlet shell tests.
+branches. The workflow fetches Glish for Cadrlet shell tests and glisp for
+Generix.
 
 For coordinated revisions, dispatch the cl-side2 workflow on the branch to
 test and set the `companions` input to a JSON object. For example,
@@ -117,14 +118,15 @@ in the run log. The workflow runs both decoders against a freshly captured
 daemon frame when the selected side2d checkout includes the capture helper.
 
 To run the same checks with local revisions, place `side2d`, `cl-side2`,
-`generix`, `cadrlet` and `glish` in one directory. From that directory run
+`generix`, `cadrlet`, `glish` and `glisp` in one directory. From that directory run
 
 ```sh
 make -C side2d daemon JOBS=2
 bash cl-side2/tests/run-stack.sh
 ```
 
-The runner uses temporary homes and disposable daemons. It requires an
+The runner uses temporary homes and disposable daemons. It covers WebSocket
+frames, WSS Chat, MCP workspace operations, agent traffic and the two UIs. It requires an
 executable daemon at `side2d/build/side2d` or the path in `SIDE2D`.
 
 ## Transcript windows
