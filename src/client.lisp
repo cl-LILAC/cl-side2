@@ -40,6 +40,8 @@
                      :documentation "Peer bound to this client, or NIL for the hub.")
    (desktop-p        :initform nil :accessor client-desktop-p
                      :documentation "Whether the daemon advertises local desktop operations.")
+   (buffer-review-p  :initform t :accessor client-buffer-review-p
+                     :documentation "Whether the daemon offers legacy buffer review. Older desktops omit the flag.")
    (protocol         :initarg :protocol         :initform :v2  :accessor client-protocol) ; :v2 or :v1
    (connected-p      :initarg :connected-p      :initform nil  :accessor client-connected-p)
    (conn-generation  :initarg :conn-generation  :initform 0    :accessor client-conn-generation)
@@ -824,7 +826,8 @@ Triggers NEEDS-RESYNC-P on epoch mismatch or explicit replay_gap/resync."
           (and (not (single-peer-p client))
                (vectorp (jget msg "capabilities"))
                (find "stream_id" (jget msg "capabilities") :test #'equal))
-          (client-desktop-p client) (jtruthy (jget msg "desktop")))
+          (client-desktop-p client) (jtruthy (jget msg "desktop"))
+          (client-buffer-review-p client) (jtruthy (jget msg "buffer_review" :true)))
     (setf (fleet-default-peer-id fleet) default-peer
           (fleet-conn-generation fleet) (client-conn-generation client)
           (client-needs-resync-p client) nil

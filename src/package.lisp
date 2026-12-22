@@ -312,6 +312,7 @@
    #:client-backoff #:client-next-req-id
    #:client-target-peer
    #:client-desktop-p
+   #:client-buffer-review-p
    #:create-space
    #:rename-space
    #:delete-space

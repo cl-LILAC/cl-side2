@@ -1226,6 +1226,27 @@
         (check-equal "99" (jget (sent) "session_id"))))
     (client-disconnect c)))
 
+(deftest test-headless-review-negotiation
+  (let* ((tr (make-mock-transport :auto-open-p t))
+         (c (make-client :transport tr))
+         (problem nil))
+    (client-connect c)
+    (client-poll c)
+    (client-handle-message c (jhash "type" "welcome" "desktop" :true "buffer_review" :false))
+    (check (client-desktop-p c))
+    (check (not (client-buffer-review-p c)))
+    (let ((count (length (mock-transport-sent-messages tr))))
+      (check (not (review-request c :open :path "local"
+                                  :on-error (lambda (err) (setf problem err)))))
+      (check-equal "unsupported" (side2-rpc-error-code problem))
+      (check (eq :not-sent (side2-rpc-error-outcome problem)))
+      (check-equal count (length (mock-transport-sent-messages tr))))
+    (check (review-request c :list))
+    (client-handle-message c (jhash "type" "welcome" "desktop" :true))
+    (check (client-buffer-review-p c))
+    (check (review-request c :open :path "legacy"))
+    (client-disconnect c)))
+
 (deftest test-bound-fleet-projection
   (dolist (peer '(nil "peer"))
     (let* ((tr (make-mock-transport :auto-open-p t))
@@ -1995,6 +2016,7 @@
   (test-pending-request-upgrade)
   (test-request-completion-and-timeouts)
   (test-resume-projects-ordered-events)
+  (test-headless-review-negotiation)
   (test-bound-fleet-projection)
   (test-json-roundtrip-and-u64-ids)
   (test-ws-handshake-and-accept)

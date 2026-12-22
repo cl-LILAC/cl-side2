@@ -29,6 +29,18 @@
                   (:proposals "buffer.proposals") (:highlights "buffer.highlights")
                   (:diagnostics "buffer.diagnostics") (:annotations "buffer.annotations")
                   (:resolve "buffer.resolve"))))
+    ;; A headless daemon still answers buffer.list with an empty array.
+    ;; Avoid sending paths or stale review actions after a daemon upgrade.
+    (when (and (client-connected-p client) (not (eq operation :list))
+               (not (client-buffer-review-p client)))
+      (let ((err (make-condition 'side2-rpc-error
+                                 :code "unsupported"
+                                 :message "This daemon has no editor. Open the file in a local editor."
+                                 :outcome :not-sent :method method)))
+        (if on-error
+            (progn (%complete-callback client on-error err)
+                   (return-from review-request nil))
+            (error err))))
     (client-send-request client method
                          (list "buffer_id" (when buffer-id (%encode-wire-id client buffer-id))
                                "path" path "proposal_id" (when proposal-id (%encode-wire-id client proposal-id))
