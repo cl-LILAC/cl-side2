@@ -180,6 +180,15 @@ Returns exact CL integer in [0, 2^64-1]. Signals SIDE2-PROTOCOL-ERROR on invalid
                  (char= (char s (json-reader-pos r)) #\"))
       (%json-fail r "expected '\"'"))
     (incf (json-reader-pos r))
+    ;; Most workspace keys and values contain no escapes. Return an owned
+    ;; substring without constructing a string output stream for each field.
+    ;; Escapes and malformed input still use the strict parser below.
+    (loop with start = (json-reader-pos r)
+          for i from start below len for ch = (char s i)
+          do (cond ((char= ch #\")
+                    (setf (json-reader-pos r) (1+ i))
+                    (return-from %json-parse-string (subseq s start i)))
+                   ((or (char= ch #\\) (< (char-code ch) #x20)) (return))))
     (with-output-to-string (out)
       (loop
         (when (>= (json-reader-pos r) len)
@@ -268,13 +277,13 @@ Returns exact CL integer in [0, 2^64-1]. Signals SIDE2-PROTOCOL-ERROR on invalid
       (loop while (and (< i len) (digit-char-p (char s i)))
             do (incf i)))
     (setf (json-reader-pos r) i)
-    (let ((tok (subseq s start i)))
-      (if float-p
-          (let ((*read-default-float-format* 'double-float))
-            (handler-case
-                (read-from-string tok)
-              (error () (%json-fail r "invalid float literal ~S" tok))))
-          (parse-integer tok)))))
+    (if float-p
+        (let ((*read-default-float-format* 'double-float)
+              (tok (subseq s start i)))
+          (handler-case
+              (read-from-string tok)
+            (error () (%json-fail r "invalid float literal ~S" tok))))
+        (parse-integer s :start start :end i))))
 
 (declaim (ftype (function (json-reader) t) %json-parse-value))
 

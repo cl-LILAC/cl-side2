@@ -197,64 +197,6 @@
     (setf (aref buf (+ off i)) (ldb (byte 8 (* i 8)) v))))
 
 ;;; ============================================================================
-;;; UTF-8 Single Codepoint Decoder (for S2F2 runs, zero string allocation!)
-;;; ============================================================================
-
-(declaim (inline %decode-utf8-codepoint))
-
-(defun %decode-utf8-codepoint (buf pos end)
-  "Decode one UTF-8 codepoint from BUF[POS..END) in-place with zero string allocation.
-Returns (values codepoint next-pos). Signals SIDE2-PROTOCOL-ERROR on invalid UTF-8."
-  (declare (type (array (unsigned-byte 8) (*)) buf)
-           (type fixnum pos end))
-  (let ((b0 (aref buf pos)))
-    (declare (type (unsigned-byte 8) b0))
-    (cond
-      ((< b0 #x80)
-       (values b0 (the fixnum (+ pos 1))))
-      ((<= #xC2 b0 #xDF)
-       (when (>= (+ pos 1) end)
-         (error 'side2-protocol-error :close-code 1007 :reason "truncated 2-byte UTF-8 in S2F2"))
-       (let ((b1 (aref buf (+ pos 1))))
-         (unless (<= #x80 b1 #xBF)
-           (error 'side2-protocol-error :close-code 1007 :reason "invalid 2-byte UTF-8 in S2F2"))
-         (values (logior (ash (logand b0 #x1F) 6) (logand b1 #x3F))
-                 (the fixnum (+ pos 2)))))
-      ((<= #xE0 b0 #xEF)
-       (when (>= (+ pos 2) end)
-         (error 'side2-protocol-error :close-code 1007 :reason "truncated 3-byte UTF-8 in S2F2"))
-       (let ((b1 (aref buf (+ pos 1)))
-             (b2 (aref buf (+ pos 2))))
-         (when (or (and (= b0 #xE0) (not (<= #xA0 b1 #xBF)))
-                   (and (= b0 #xED) (not (<= #x80 b1 #x9F)))
-                   (and (/= b0 #xE0) (/= b0 #xED) (not (<= #x80 b1 #xBF)))
-                   (not (<= #x80 b2 #xBF)))
-           (error 'side2-protocol-error :close-code 1007 :reason "invalid 3-byte UTF-8 in S2F2"))
-         (values (logior (ash (logand b0 #x0F) 12)
-                         (ash (logand b1 #x3F) 6)
-                         (logand b2 #x3F))
-                 (the fixnum (+ pos 3)))))
-      ((<= #xF0 b0 #xF4)
-       (when (>= (+ pos 3) end)
-         (error 'side2-protocol-error :close-code 1007 :reason "truncated 4-byte UTF-8 in S2F2"))
-       (let ((b1 (aref buf (+ pos 1)))
-             (b2 (aref buf (+ pos 2)))
-             (b3 (aref buf (+ pos 3))))
-         (when (or (and (= b0 #xF0) (not (<= #x90 b1 #xBF)))
-                   (and (= b0 #xF4) (not (<= #x80 b1 #x8F)))
-                   (and (<= #xF1 b0 #xF3) (not (<= #x80 b1 #xBF)))
-                   (not (<= #x80 b2 #xBF))
-                   (not (<= #x80 b3 #xBF)))
-           (error 'side2-protocol-error :close-code 1007 :reason "invalid 4-byte UTF-8 in S2F2"))
-         (values (logior (ash (logand b0 #x07) 18)
-                         (ash (logand b1 #x3F) 12)
-                         (ash (logand b2 #x3F) 6)
-                         (logand b3 #x3F))
-                 (the fixnum (+ pos 4)))))
-      (t
-       (error 'side2-protocol-error :close-code 1007 :reason "invalid UTF-8 lead byte in S2F2")))))
-
-;;; ============================================================================
 ;;; S2F2 Binary Frame Decoder (Validate-Before-Allocate!)
 ;;; ============================================================================
 

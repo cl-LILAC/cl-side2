@@ -105,6 +105,53 @@
   (check-signals side2-protocol-error (json-parse "{\"a\":1} trailing"))
   (check-signals side2-protocol-error (json-parse "[[[[[1]]]]]" :max-depth 3)))
 
+(deftest test-workspace-text-decoding
+  ;; An unescaped value still belongs to the caller after the input is reused.
+  (let* ((src (copy-seq "{\"simple\":\"λ\",\"escaped\":\"line\\n\\u0042\",\"signed\":-1024}"))
+         (msg (json-parse src)))
+    (fill src #\Space)
+    (check-equal "λ" (jget msg "simple"))
+    (check-equal (format nil "line~%B") (jget msg "escaped"))
+    (check-equal -1024 (jget msg "signed")))
+  (check-signals side2-protocol-error (json-parse (format nil "\"bad~Ctext\"" #\Nul)))
+  (check-signals side2-protocol-error (json-parse "\"unterminated"))
+  (check-signals side2-protocol-error (json-parse "\"bad\\q\""))
+  (let* ((s (map 'string #'code-char '(0 127 128 2047 2048 55295 57344 65535 65536 1114111)))
+         (bytes (string-to-utf8-octets s))
+         (n (length bytes))
+         (storage (make-array (+ 4 n) :element-type '(unsigned-byte 8) :initial-element 255))
+         (slice (make-array (+ n 2) :element-type '(unsigned-byte 8) :displaced-to storage
+                                    :displaced-index-offset 1 :fill-pointer (+ n 1))))
+    (replace storage bytes :start1 2)
+    (check (utf8-valid-p #(nil 65 66 999) :start 1 :end 3))
+    (check (not (utf8-valid-p #(nil 65 66 999) :start 1)))
+    (check (utf8-valid-p slice :start 1))
+    (check (not (utf8-valid-p slice)))
+    (check-equal s (octets-to-utf8-string slice :start 1))
+    (check-equal "" (octets-to-utf8-string bytes :start n))
+    (check-equal s (octets-to-utf8-string storage :start 2 :end (+ 2 n)))
+    (loop for i from 1 below n do
+      (let ((decoder (make-ws-decoder)))
+        (check (null (ws-decoder-feed decoder (ws-encode-frame +ws-opcode-text+
+                                                               (subseq bytes 0 i) :fin nil :mask nil))))
+        (check-equal (list (list :text s))
+                     (ws-decoder-feed decoder (ws-encode-frame +ws-opcode-cont+
+                                                              (subseq bytes i) :mask nil))))))
+  (dolist (bad '((128) (192 128) (194) (224 159 191) (237 160 128) (226 130)
+                 (240 143 191 191) (244 144 128 128) (245 128 128 128) (240 144 128)))
+    (let ((bytes (coerce bad '(vector (unsigned-byte 8)))))
+      (check (not (utf8-valid-p bytes)))
+      (handler-case (progn (octets-to-utf8-string bytes) (error "Bad UTF-8 was accepted"))
+        (side2-protocol-error (e) (check-equal 1007 (side2-protocol-error-close-code e))))))
+  ;; Leave room for headers and allocator granularity, but no growing scratch
+  ;; strings alongside the returned four-byte character array.
+  (let* ((input (make-string 36000 :initial-element #\a))
+         (bytes (progn (setf (char input 17500) #\λ) (string-to-utf8-octets input))))
+    (check-equal input (octets-to-utf8-string bytes))
+    (let ((before (sb-ext:get-bytes-consed)))
+      (dotimes (i 32) (check (string= input (octets-to-utf8-string bytes))))
+      (check (< (- (sb-ext:get-bytes-consed) before) (* 5 32 (length input)))))))
+
 ;;; ============================================================================
 ;;; 2. RFC 6455 WebSocket Handshake, Masking, Fragmentation, Control, UTF-8
 ;;; ============================================================================
@@ -2052,6 +2099,7 @@
   (test-headless-review-negotiation)
   (test-bound-fleet-projection)
   (test-json-roundtrip-and-u64-ids)
+  (test-workspace-text-decoding)
   (test-ws-handshake-and-accept)
   (test-ws-masking-fragmentation-control-and-bounds)
   (test-ws-prng-zero-syscall-masking)
